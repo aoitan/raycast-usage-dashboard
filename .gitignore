@@ -1,0 +1,16 @@
+# Dependencies and build artifacts
+node_modules/
+dist/
+.raycast/
+assets/collector/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS / Editor
+.DS_Store
+*.log
+.env
+.env.*

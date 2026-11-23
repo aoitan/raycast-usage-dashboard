@@ -1,0 +1,102 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "ai-usage-dashboard",
+  "title": "AI Usage Dashboard",
+  "description": "Monitor subscription usage, remaining limits, and reset times for Claude, ChatGPT (Codex), and Gemini (Antigravity).",
+  "icon": "icon.png",
+  "author": "aoitan",
+  "categories": [
+    "Developer Tools",
+    "Productivity"
+  ],
+  "license": "MIT",
+  "commands": [
+    {
+      "name": "index",
+      "title": "AI Usage Dashboard",
+      "description": "View subscription usage limits and reset times across Claude, Codex, and Gemini (Antigravity)",
+      "mode": "view"
+    },
+    {
+      "name": "menu-bar",
+      "title": "AI Usage Menu Bar",
+      "description": "Show remaining AI subscription quota in the macOS menu bar with background refresh",
+      "mode": "menu-bar",
+      "interval": "15m"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "cacheFilePath",
+      "type": "textfield",
+      "required": false,
+      "title": "Cache File Path",
+      "description": "Path to the collector output status.json file",
+      "default": "~/.cache/ai-usage/status.json",
+      "placeholder": "~/.cache/ai-usage/status.json"
+    },
+    {
+      "name": "collectorScriptPath",
+      "type": "textfield",
+      "required": false,
+      "title": "Collector Script Path (Optional)",
+      "description": "Override path to collect_usage.py; leave blank to use the bundled collector",
+      "placeholder": "Auto-detected from extension assets"
+    },
+    {
+      "name": "codexWorkdir",
+      "type": "textfield",
+      "required": false,
+      "title": "Codex Working Directory (Optional)",
+      "description": "Trusted folder path passed to Codex CLI when refreshing",
+      "placeholder": "Leave blank to use default repository/home directory"
+    },
+    {
+      "name": "staleAfterMinutes",
+      "type": "textfield",
+      "required": false,
+      "title": "Stale Threshold (Minutes)",
+      "description": "Mark cached data as stale if older than this many minutes",
+      "default": "60",
+      "placeholder": "60"
+    },
+    {
+      "name": "timeoutSeconds",
+      "type": "textfield",
+      "required": false,
+      "title": "CLI Timeout (Seconds)",
+      "description": "Per-CLI PTY timeout in seconds during refresh",
+      "default": "15",
+      "placeholder": "15"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.95.0",
+    "@raycast/utils": "^1.19.1"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.0.5",
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.0.10",
+    "eslint": "^9.16.0",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.2"
+  },
+  "scripts": {
+    "sync-collector": "node scripts/sync_collector.mjs",
+    "predev": "npm run sync-collector",
+    "dev": "ray develop",
+    "prebuild": "npm run sync-collector",
+    "build": "ray build -e dist -o dist",
+    "build:raycast": "npm run sync-collector && ray build -e dist",
+    "lint:local": "eslint src && prettier --check \"src/**/*.{ts,tsx}\"",
+    "lint:store": "ray lint",
+    "lint": "npm run lint:local",
+    "fix-lint": "eslint src --fix && prettier --write \"src/**/*.{ts,tsx}\"",
+    "typecheck": "tsc --noEmit",
+    "test:py": "python3 -m unittest discover -s collector/tests -v",
+    "test:ts": "node --test tests/cache_and_format.test.ts",
+    "test": "npm run test:py && npm run test:ts",
+    "collect": "python3 collector/collect_usage.py"
+  }
+}
