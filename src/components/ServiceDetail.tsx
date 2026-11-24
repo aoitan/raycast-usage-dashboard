@@ -2,13 +2,14 @@ import { Action, ActionPanel, Detail, Icon, Keyboard } from "@raycast/api";
 import { useCallback, useState } from "react";
 
 import { RawLogDetail } from "./RawLogDetail";
-import { type CacheReadResult, isRecordAged } from "../lib/cache";
+import type { CacheReadResult } from "../lib/cache";
 import {
   buildClipboardSummary,
   buildServiceDetailMarkdown,
   formatLocalTimestamp,
   formatPercent,
   formatRelativeTimeJa,
+  formatResetDisplay,
   getStatusBadgeLabel,
 } from "../lib/format";
 import type { ServiceId, ServiceUsageRecord } from "../types";
@@ -40,31 +41,29 @@ export function ServiceDetail({ initialRecord, cachePath, staleAfterMinutes, onR
     [onRefresh, record.service],
   );
 
-  const recordAged = isRecordAged(record.updatedAt, staleAfterMinutes);
-
   return (
     <Detail
       isLoading={isRefreshing}
       navigationTitle={record.displayName}
-      markdown={buildServiceDetailMarkdown(record, recordAged)}
+      markdown={buildServiceDetailMarkdown(record, staleAfterMinutes)}
       metadata={
         <Detail.Metadata>
-          <Detail.Metadata.Label title="Status" text={getStatusBadgeLabel(record, recordAged)} />
+          <Detail.Metadata.Label title="Status" text={getStatusBadgeLabel(record, staleAfterMinutes)} />
           <Detail.Metadata.Label title="Plan" text={record.plan ?? "-"} />
           <Detail.Metadata.Label title="Source CLI" text={record.sourceCli} />
           {record.sessionUsage && (
             <Detail.Metadata.Label
               title={record.sessionUsage.label}
-              text={`${formatPercent(record.sessionUsage.remainingPercent)} left (${formatPercent(record.sessionUsage.usedPercent)} used)`}
+              text={`${formatPercent(record.sessionUsage.remainingPercent)} left (${formatPercent(record.sessionUsage.usedPercent)} used)${record.sessionUsage.stale ? " [Stale]" : ""}`}
             />
           )}
           {record.weeklyUsage && (
             <Detail.Metadata.Label
               title={record.weeklyUsage.label}
-              text={`${formatPercent(record.weeklyUsage.remainingPercent)} left (${formatPercent(record.weeklyUsage.usedPercent)} used)`}
+              text={`${formatPercent(record.weeklyUsage.remainingPercent)} left (${formatPercent(record.weeklyUsage.usedPercent)} used)${record.weeklyUsage.stale ? " [Stale]" : ""}`}
             />
           )}
-          <Detail.Metadata.Label title="Reset" text={record.resetAt ?? "-"} />
+          <Detail.Metadata.Label title="Reset" text={formatResetDisplay(record.resetAt, record.resetAtRaw)} />
           <Detail.Metadata.Separator />
           <Detail.Metadata.Label
             title="Updated At"
@@ -109,7 +108,7 @@ export function ServiceDetail({ initialRecord, cachePath, staleAfterMinutes, onR
             />
             <Action.CopyToClipboard
               title="Copy Usage Summary"
-              content={buildClipboardSummary(record)}
+              content={buildClipboardSummary(record, staleAfterMinutes)}
               shortcut={Keyboard.Shortcut.Common.Copy}
             />
           </ActionPanel.Section>

@@ -3,22 +3,19 @@ import { useCallback, useEffect, useState } from "react";
 
 import { RawLogDetail } from "./components/RawLogDetail";
 import { ServiceDetail } from "./components/ServiceDetail";
-import {
-  type CacheReadResult,
-  isRecordAged,
-  parsePositiveInt,
-  readUsageCacheAsync,
-  resolveCachePath,
-} from "./lib/cache";
+import { type CacheReadResult, parsePositiveInt, readUsageCacheAsync, resolveCachePath } from "./lib/cache";
 import { runCollector } from "./lib/collector";
 import {
   buildClipboardSummary,
   formatPercent,
   formatRelativeTimeJa,
+  formatResetCompact,
+  formatResetDisplay,
+  getEffectiveServiceStatus,
   getPrimaryRemainingPercent,
   getRemainingTone,
 } from "./lib/format";
-import type { ExtensionPreferences, ServiceId, ServiceUsageRecord } from "./types";
+import type { ExtensionPreferences, ServiceId, ServiceStatus, ServiceUsageRecord } from "./types";
 
 function toneToRaycastColor(tone: "green" | "orange" | "red"): Color {
   switch (tone) {
@@ -31,11 +28,11 @@ function toneToRaycastColor(tone: "green" | "orange" | "red"): Color {
   }
 }
 
-function getServiceIcon(record: ServiceUsageRecord, isAged: boolean): List.Item.Props["icon"] {
-  if (record.status === "error") {
+function getServiceIcon(record: ServiceUsageRecord, effectiveStatus: ServiceStatus): List.Item.Props["icon"] {
+  if (effectiveStatus === "error") {
     return { source: Icon.XMarkCircle, tintColor: Color.Red };
   }
-  if (record.status === "stale" || isAged) {
+  if (effectiveStatus === "stale") {
     return { source: Icon.Clock, tintColor: Color.Yellow };
   }
   const primaryRemaining = getPrimaryRemainingPercent(record);
@@ -43,24 +40,24 @@ function getServiceIcon(record: ServiceUsageRecord, isAged: boolean): List.Item.
   return { source: Icon.CheckCircle, tintColor };
 }
 
-function getBucketTagColor(remainingPercent: number, status: ServiceUsageRecord["status"]): Color {
-  if (status === "stale") {
+function getBucketTagColor(remainingPercent: number, effectiveStatus: ServiceStatus, bucketStale?: boolean): Color {
+  if (effectiveStatus === "stale" || bucketStale) {
     return Color.Yellow;
   }
   return toneToRaycastColor(getRemainingTone(remainingPercent));
 }
 
-function buildItemAccessories(record: ServiceUsageRecord, isAged: boolean): List.Item.Accessory[] {
+function buildItemAccessories(record: ServiceUsageRecord, effectiveStatus: ServiceStatus): List.Item.Accessory[] {
   const accessories: List.Item.Accessory[] = [];
 
-  if (record.status === "stale" || (record.status === "ok" && isAged)) {
+  if (effectiveStatus === "stale") {
     accessories.push({
       tag: { value: "STALE", color: Color.Yellow },
-      tooltip: "キャッシュが古い、または最新取得に失敗したため前回値を表示しています",
+      tooltip: "キャッシュが古い、または一部/直近取得に失敗したため前回値を表示しています",
     });
   }
 
-  if (record.status === "error" && !record.sessionUsage && !record.weeklyUsage) {
+  if (effectiveStatus === "error" && !record.sessionUsage && !record.weeklyUsage) {
     accessories.push({
       tag: { value: record.error?.code ?? "ERROR", color: Color.Red },
       tooltip: record.error?.message ?? "取得エラー",
@@ -69,29 +66,32 @@ function buildItemAccessories(record: ServiceUsageRecord, isAged: boolean): List
   }
 
   if (record.sessionUsage) {
+    const staleMark = record.sessionUsage.stale ? " [Stale]" : "";
     accessories.push({
       tag: {
         value: `5h ${formatPercent(record.sessionUsage.remainingPercent)}`,
-        color: getBucketTagColor(record.sessionUsage.remainingPercent, record.status),
+        color: getBucketTagColor(record.sessionUsage.remainingPercent, effectiveStatus, record.sessionUsage.stale),
       },
-      tooltip: `${record.sessionUsage.label}: ${formatPercent(record.sessionUsage.remainingPercent)} left`,
+      tooltip: `${record.sessionUsage.label}: ${formatPercent(record.sessionUsage.remainingPercent)} left${staleMark}`,
     });
   }
 
   if (record.weeklyUsage) {
+    const staleMark = record.weeklyUsage.stale ? " [Stale]" : "";
     accessories.push({
       tag: {
         value: `Wk ${formatPercent(record.weeklyUsage.remainingPercent)}`,
-        color: getBucketTagColor(record.weeklyUsage.remainingPercent, record.status),
+        color: getBucketTagColor(record.weeklyUsage.remainingPercent, effectiveStatus, record.weeklyUsage.stale),
       },
-      tooltip: `${record.weeklyUsage.label}: ${formatPercent(record.weeklyUsage.remainingPercent)} left`,
+      tooltip: `${record.weeklyUsage.label}: ${formatPercent(record.weeklyUsage.remainingPercent)} left${staleMark}`,
     });
   }
 
-  if (record.resetAt) {
+  const compactReset = formatResetCompact(record.resetAt, record.resetAtRaw);
+  if (compactReset) {
     accessories.push({
-      text: record.resetAt,
-      tooltip: `Reset: ${record.resetAt}`,
+      text: compactReset,
+      tooltip: `Reset: ${formatResetDisplay(record.resetAt, record.resetAtRaw)}`,
     });
   }
 
@@ -212,19 +212,19 @@ export default function Command() {
       )}
 
       {services.map((record) => {
-        const recordAged = isRecordAged(record.updatedAt, staleAfterMinutes);
+        const effectiveStatus = getEffectiveServiceStatus(record, staleAfterMinutes);
         const subtitle =
-          record.status === "error" && record.error ? record.error.code : (record.plan ?? record.sourceCli);
+          effectiveStatus === "error" && record.error ? record.error.code : (record.plan ?? record.sourceCli);
 
         return (
           <List.Item
             key={record.service}
             id={record.service}
-            icon={getServiceIcon(record, recordAged)}
+            icon={getServiceIcon(record, effectiveStatus)}
             title={record.displayName}
             subtitle={subtitle}
             keywords={[record.service, record.displayName, record.sourceCli, record.plan ?? ""]}
-            accessories={buildItemAccessories(record, recordAged)}
+            accessories={buildItemAccessories(record, effectiveStatus)}
             actions={
               <ActionPanel>
                 <Action.Push
@@ -269,7 +269,7 @@ export default function Command() {
                   />
                   <Action.CopyToClipboard
                     title="Copy Usage Summary"
-                    content={buildClipboardSummary(record)}
+                    content={buildClipboardSummary(record, staleAfterMinutes)}
                     shortcut={Keyboard.Shortcut.Common.Copy}
                   />
                 </ActionPanel.Section>

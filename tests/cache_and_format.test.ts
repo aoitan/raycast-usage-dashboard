@@ -4,13 +4,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { expandHome, isRecordAged, readUsageCache, readUsageCacheAsync, resolveCachePath } from "../src/lib/cache.ts";
+import { expandHome, readUsageCache, readUsageCacheAsync, resolveCachePath } from "../src/lib/cache.ts";
 import {
   buildClipboardSummary,
   buildMenuBarTitle,
   buildServiceDetailMarkdown,
   formatRelativeTimeJa,
+  formatResetCompact,
+  formatResetDisplay,
+  getEffectiveServiceStatus,
   getRemainingTone,
+  isRecordAged,
   renderProgressBar,
 } from "../src/lib/format.ts";
 import type { ServiceUsageRecord, UsageStatusFile } from "../src/types.ts";
@@ -173,7 +177,8 @@ test("buildServiceDetailMarkdown formats ok, stale, extraQuotas, and error state
       },
     ],
   });
-  const mdOk = buildServiceDetailMarkdown(okWithExtra, false);
+  const fixedNow = Date.parse("2026-11-23T15:10:00Z");
+  const mdOk = buildServiceDetailMarkdown(okWithExtra, 60, fixedNow);
   assert.match(mdOk, /Gemini \(Antigravity\)/);
   assert.match(mdOk, /35% left/);
   assert.match(mdOk, /CLAUDE AND GPT MODELS/);
@@ -188,20 +193,86 @@ test("buildServiceDetailMarkdown formats ok, stale, extraQuotas, and error state
     updatedAt: null,
     error: { code: "AUTH_REQUIRED", message: "claude auth login が必要です" },
   });
-  const mdErr = buildServiceDetailMarkdown(errRecord, false);
+  const mdErr = buildServiceDetailMarkdown(errRecord, 60, fixedNow);
   assert.match(mdErr, /AUTH_REQUIRED/);
   assert.match(mdErr, /claude auth login が必要です/);
 
-  const summary = buildClipboardSummary(okWithExtra);
+  const summary = buildClipboardSummary(okWithExtra, 60, fixedNow);
   assert.match(summary, /Gemini \(Antigravity\)/);
   assert.match(summary, /35%/);
 });
 
 test("buildMenuBarTitle summarizes lowest remaining quota", () => {
   const services = [
-    makeSampleRecord({ service: "codex", sessionUsage: { label: "5h", usedPercent: 65, remainingPercent: 35, resetAt: "02:00" } }),
-    makeSampleRecord({ service: "gemini", sessionUsage: { label: "5h", usedPercent: 5, remainingPercent: 95, resetAt: "4h" } }),
+    makeSampleRecord({
+      service: "codex",
+      sessionUsage: { label: "5h", usedPercent: 65, remainingPercent: 35, resetAt: "02:00" },
+    }),
+    makeSampleRecord({
+      service: "gemini",
+      sessionUsage: { label: "5h", usedPercent: 5, remainingPercent: 95, resetAt: "4h" },
+    }),
   ];
-  assert.equal(buildMenuBarTitle(services), "AI 35%");
-  assert.equal(buildMenuBarTitle([]), "AI --");
+  assert.equal(buildMenuBarTitle(services, 60, Date.parse("2026-11-23T15:10:00Z")), "AI 35%");
+  assert.equal(buildMenuBarTitle([], 60, Date.parse("2026-11-23T15:10:00Z")), "AI --");
+});
+
+test("readUsageCache rejects malformed service entries without crashing UI", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-usage-malformed-test-"));
+  try {
+    const cases: unknown[] = [
+      { schemaVersion: 1, generatedAt: "2026-11-23T15:00:00Z", services: [null] },
+      { schemaVersion: 1, generatedAt: "2026-11-23T15:00:00Z", services: [{ service: "codex" }] },
+      {
+        schemaVersion: 1,
+        generatedAt: "2026-11-23T15:00:00Z",
+        services: [
+          makeSampleRecord({ sessionUsage: { label: "5h", usedPercent: 120, remainingPercent: 0, resetAt: null } }),
+        ],
+      },
+    ];
+    for (let i = 0; i < cases.length; i++) {
+      const p = path.join(tmpDir, `bad_${i}.json`);
+      fs.writeFileSync(p, JSON.stringify(cases[i]), "utf8");
+      const syncRes = readUsageCache(p, 60);
+      assert.equal(syncRes.statusFile, null);
+      assert.ok(syncRes.parseError);
+      const asyncRes = await readUsageCacheAsync(p, 60);
+      assert.equal(asyncRes.statusFile, null);
+      assert.ok(asyncRes.parseError);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("aged ok records consistently render as stale across status, menu bar, summary, and detail", () => {
+  const fourDaysLater = Date.parse("2026-11-27T15:00:00Z");
+  const agedOk = makeSampleRecord({
+    status: "ok",
+    updatedAt: "2026-11-23T15:00:00Z",
+  });
+  assert.equal(getEffectiveServiceStatus(agedOk, 60, fourDaysLater), "stale");
+  assert.equal(buildMenuBarTitle([agedOk], 60, fourDaysLater), "AI 35% ⚠");
+  assert.match(buildClipboardSummary(agedOk, 60, fourDaysLater), /\[STALE\]/);
+  assert.match(buildServiceDetailMarkdown(agedOk, 60, fourDaysLater), /キャッシュが古くなっています|Stale/);
+});
+
+test("dynamic reset formatting updates countdown over time and marks unknown formats", () => {
+  const resetIso = "2026-11-24T05:00:00+09:00";
+  const t1 = Date.parse("2026-11-24T02:00:00+09:00");
+  const t2 = Date.parse("2026-11-24T04:15:00+09:00");
+  const t3 = Date.parse("2026-11-24T05:05:00+09:00");
+
+  assert.match(formatResetCompact(resetIso, "in 3h", t1), /3h/);
+  assert.match(formatResetCompact(resetIso, "in 3h", t2), /45m/);
+  assert.equal(formatResetCompact(resetIso, "in 3h", t3), "リセット済");
+  assert.equal(formatResetDisplay(resetIso, "in 3h", t3), "リセット済み");
+
+  assert.equal(formatResetCompact(null, "soonish", t1), "不明");
+  assert.match(formatResetDisplay(null, "soonish", t1), /^不明 \(soonish\)$/);
+  assert.equal(formatResetCompact("8:49am (Asia/Tokyo)", undefined, t1), "不明");
+  assert.equal(formatResetDisplay("8:49am (Asia/Tokyo)", undefined, t1), "不明 (8:49am (Asia/Tokyo))");
+  assert.equal(formatResetCompact("Quota available", undefined, t1), "");
+  assert.equal(formatResetDisplay("Quota available", undefined, t1), "枠あり (リセット不要)");
 });

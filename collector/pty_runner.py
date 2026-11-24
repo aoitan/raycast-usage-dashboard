@@ -10,15 +10,90 @@ import signal
 import struct
 import subprocess
 import termios
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+try:
+    import pwd
+except ImportError:  # pragma: no cover
+    pwd = None  # type: ignore[assignment]
 
 from collector.vt_screen import render_vt_screen
 
 
 _NVM_BIN_RE = re.compile(r"/v(\d+)\.(\d+)\.(\d+)/bin/?$")
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PGIDS: Set[int] = set()
+SHUTDOWN_EVENT = threading.Event()
+
+
+def _register_pgid(pgid: int) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_PGIDS.add(pgid)
+
+
+def _unregister_pgid(pgid: int) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_PGIDS.discard(pgid)
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_group(
+    pgid: int,
+    process: Optional[subprocess.Popen] = None,
+    grace_sec: float = 0.45,
+) -> None:
+    """Terminate an entire process group (leader + descendants), escalating to SIGKILL."""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        leader_done = True if process is None else (process.poll() is not None)
+        if leader_done and not _pgid_alive(pgid):
+            break
+        time.sleep(0.04)
+
+    if _pgid_alive(pgid) or (process is not None and process.poll() is None):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        kill_wait_deadline = time.monotonic() + 0.5
+        while time.monotonic() < kill_wait_deadline and _pgid_alive(pgid):
+            time.sleep(0.02)
+
+    if process is not None:
+        try:
+            process.wait(timeout=1.5)
+        except Exception:
+            pass
+
+
+def terminate_all_active_pgids() -> None:
+    """Kill all active child process groups registered by this collector process."""
+    with _ACTIVE_LOCK:
+        pgids = list(_ACTIVE_PGIDS)
+    for pgid in pgids:
+        _terminate_process_group(pgid, process=None, grace_sec=0.25)
+        _unregister_pgid(pgid)
 
 
 def _semver_key(path_str: str) -> Tuple[int, int, int]:
@@ -85,6 +160,19 @@ def build_child_env(binary_path: str) -> Dict[str, str]:
     env.setdefault("LANG", "en_US.UTF-8")
     env.setdefault("LC_ALL", "en_US.UTF-8")
 
+    # Raycast 等から起動されると USER/LOGNAME が欠落し macOS Keychain 参照が失敗することがあるため補完する
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid())
+            if not env.get("USER") and pw.pw_name:
+                env["USER"] = pw.pw_name
+            if not env.get("LOGNAME") and pw.pw_name:
+                env["LOGNAME"] = pw.pw_name
+            if not env.get("HOME") and pw.pw_dir:
+                env["HOME"] = pw.pw_dir
+        except Exception:
+            pass
+
     bin_dir = str(Path(binary_path).resolve().parent)
     raw_bin_dir = str(Path(binary_path).parent)
     prefix_dirs: List[str] = []
@@ -97,6 +185,36 @@ def build_child_env(binary_path: str) -> Dict[str, str]:
     return env
 
 
+def run_short_command(
+    cmd: List[str],
+    env: Dict[str, str],
+    timeout_sec: float = 5.0,
+) -> Tuple[int, str, str]:
+    """Run a short non-PTY command inside its own session with group cleanup."""
+    if SHUTDOWN_EVENT.is_set():
+        raise InterruptedError("Collector shutdown requested")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    _register_pgid(pgid)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        return proc.returncode or 0, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(pgid, process=proc, grace_sec=0.2)
+        raise
+    finally:
+        _terminate_process_group(pgid, process=proc, grace_sec=0.1)
+        _unregister_pgid(pgid)
+
+
 @dataclass
 class PtyRunResult:
     screen: str
@@ -104,6 +222,7 @@ class PtyRunResult:
     timed_out: bool
     blocked: bool
     elapsed_ms: int
+    complete: bool = False
 
 
 def run_pty_command(
@@ -117,25 +236,51 @@ def run_pty_command(
     ready_pred: Optional[Callable[[str], bool]] = None,
     blocking_pred: Optional[Callable[[str], bool]] = None,
     done_pred: Optional[Callable[[str], bool]] = None,
+    complete_pred: Optional[Callable[[str], bool]] = None,
+    partial_pred: Optional[Callable[[str], bool]] = None,
     retry_slash_pred: Optional[Callable[[str], bool]] = None,
     retry_delay_sec: float = 2.5,
     post_slash_settle_sec: float = 1.5,
+    partial_settle_sec: float = 2.5,
 ) -> PtyRunResult:
-    """Launch a CLI inside a PTY, send a slash command safely, and guarantee process cleanup."""
+    """Launch a CLI inside a PTY, send a slash command safely, and guarantee group cleanup."""
+    effective_complete_pred = complete_pred or done_pred
+
+    if SHUTDOWN_EVENT.is_set():
+        return PtyRunResult(
+            screen="",
+            raw_output="",
+            timed_out=False,
+            blocked=False,
+            elapsed_ms=0,
+            complete=False,
+        )
+
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     env = build_child_env(cmd[0])
-    process = subprocess.Popen(
-        cmd,
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        cwd=cwd,
-        env=env,
-        preexec_fn=os.setsid,
-    )
-    os.close(slave)
+    process: Optional[subprocess.Popen] = None
+    pgid: Optional[int] = None
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+        )
+        pgid = process.pid
+        _register_pgid(pgid)
+    finally:
+        try:
+            os.close(slave)
+        except OSError:
+            pass
+
+    assert process is not None and pgid is not None
 
     buf = bytearray()
     start = time.monotonic()
@@ -144,11 +289,17 @@ def run_pty_command(
     retried = False
     timed_out = False
     blocked = False
+    is_complete_result = False
     last_screen = ""
     last_change_at = start
+    complete_since: Optional[float] = None
+    partial_since: Optional[float] = None
 
     try:
         while True:
+            if SHUTDOWN_EVENT.is_set():
+                break
+
             now = time.monotonic()
             if now - start >= timeout_sec:
                 timed_out = True
@@ -191,14 +342,37 @@ def run_pty_command(
                     stage = "WAITING_RESULT"
                     stage_at = now
             elif stage == "WAITING_RESULT":
-                if done_pred and done_pred(last_screen):
-                    if now - last_change_at >= 0.6 or now - stage_at >= post_slash_settle_sec:
+                is_complete = bool(effective_complete_pred and effective_complete_pred(last_screen))
+                if is_complete:
+                    if complete_since is None:
+                        complete_since = now
+                    partial_since = None
+                    if (now - last_change_at >= 0.6 and now - complete_since >= 0.5) or (
+                        now - complete_since >= post_slash_settle_sec
+                    ):
+                        is_complete_result = True
                         break
-                elif retry_slash_pred and not retried and now - stage_at >= retry_delay_sec and retry_slash_pred(last_screen):
-                    os.write(master, slash_cmd.encode("utf-8"))
-                    retried = True
-                    stage = "RETRY_TYPED"
-                    stage_at = now
+                else:
+                    complete_since = None
+                    is_partial = bool(partial_pred and partial_pred(last_screen))
+                    if is_partial:
+                        if partial_since is None:
+                            partial_since = now
+                        if now - last_change_at >= partial_settle_sec and now - partial_since >= partial_settle_sec:
+                            break
+                    else:
+                        partial_since = None
+
+                    if (
+                        retry_slash_pred
+                        and not retried
+                        and now - stage_at >= retry_delay_sec
+                        and retry_slash_pred(last_screen)
+                    ):
+                        os.write(master, slash_cmd.encode("utf-8"))
+                        retried = True
+                        stage = "RETRY_TYPED"
+                        stage_at = now
             elif stage == "RETRY_TYPED":
                 if now - stage_at >= 0.45:
                     os.write(master, b"\r")
@@ -208,20 +382,8 @@ def run_pty_command(
             if process.poll() is not None and not select.select([master], [], [], 0.05)[0]:
                 break
     finally:
-        try:
-            pgid = os.getpgid(process.pid)
-            os.killpg(pgid, signal.SIGTERM)
-            deadline = time.monotonic() + 0.35
-            while time.monotonic() < deadline and process.poll() is None:
-                time.sleep(0.05)
-            if process.poll() is None:
-                os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            process.wait(timeout=2.0)
-        except Exception:
-            pass
+        _terminate_process_group(pgid, process=process, grace_sec=0.45)
+        _unregister_pgid(pgid)
         try:
             os.close(master)
         except OSError:
@@ -236,4 +398,5 @@ def run_pty_command(
         timed_out=timed_out,
         blocked=blocked,
         elapsed_ms=elapsed_ms,
+        complete=is_complete_result,
     )

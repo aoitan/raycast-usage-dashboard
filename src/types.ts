@@ -6,6 +6,9 @@ export interface UsageBucket {
   usedPercent: number;
   remainingPercent: number;
   resetAt: string | null;
+  resetAtRaw?: string | null;
+  updatedAt?: string | null;
+  stale?: boolean;
   detail?: string;
 }
 
@@ -37,6 +40,7 @@ export interface ServiceUsageRecord {
   weeklyUsage: UsageBucket | null;
   extraQuotas: ExtraQuotaBucket[];
   resetAt: string | null;
+  resetAtRaw?: string | null;
   updatedAt: string | null;
   lastAttemptAt: string;
   error: ServiceError | null;

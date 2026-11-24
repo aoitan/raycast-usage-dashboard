@@ -1,4 +1,4 @@
-import type { ExtraQuotaBucket, ServiceUsageRecord, UsageBucket } from "../types";
+import type { ExtraQuotaBucket, ServiceStatus, ServiceUsageRecord, UsageBucket } from "../types";
 
 export type RemainingTone = "green" | "orange" | "red";
 
@@ -33,6 +33,42 @@ export function getRemainingTone(remainingPercent: number): RemainingTone {
   return "red";
 }
 
+export function isRecordAged(
+  updatedAt: string | null | undefined,
+  staleAfterMinutes: number,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!updatedAt) {
+    return true;
+  }
+  const parsedMs = Date.parse(updatedAt);
+  if (!Number.isFinite(parsedMs)) {
+    return true;
+  }
+  const ageMinutes = (nowMs - parsedMs) / 60000;
+  return ageMinutes >= staleAfterMinutes;
+}
+
+export function getEffectiveServiceStatus(
+  record: ServiceUsageRecord,
+  staleAfterMinutes: number = 60,
+  nowMs: number = Date.now(),
+): ServiceStatus {
+  if (record.status === "error") {
+    return "error";
+  }
+  if (record.status === "stale") {
+    return "stale";
+  }
+  if (record.sessionUsage?.stale === true || record.weeklyUsage?.stale === true) {
+    return "stale";
+  }
+  if (isRecordAged(record.updatedAt, staleAfterMinutes, nowMs)) {
+    return "stale";
+  }
+  return "ok";
+}
+
 export function formatRelativeTimeJa(isoString: string | null, nowMs: number = Date.now()): string {
   if (!isoString) {
     return "未取得";
@@ -57,7 +93,7 @@ export function formatRelativeTimeJa(isoString: string | null, nowMs: number = D
   return `${diffDays}日前`;
 }
 
-export function formatLocalTimestamp(isoString: string | null): string {
+export function formatLocalTimestamp(isoString: string | null | undefined): string {
   if (!isoString) {
     return "-";
   }
@@ -68,16 +104,114 @@ export function formatLocalTimestamp(isoString: string | null): string {
   return new Date(ms).toLocaleString("ja-JP", { hour12: false });
 }
 
-function renderBucketSection(title: string, bucket: UsageBucket | null): string[] {
+function formatCountdownDuration(diffMs: number): string {
+  const totalMinutes = Math.floor(Math.max(0, diffMs) / 60000);
+  if (totalMinutes < 1) {
+    return "1m未満";
+  }
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const mins = totalMinutes % 60;
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return `${mins}m`;
+}
+
+function formatAbsoluteHint(targetMs: number, nowMs: number): string {
+  const target = new Date(targetMs);
+  const now = new Date(nowMs);
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  const hh = String(target.getHours()).padStart(2, "0");
+  const mm = String(target.getMinutes()).padStart(2, "0");
+  if (sameDay) {
+    return `${hh}:${mm}`;
+  }
+  return `${target.getMonth() + 1}/${target.getDate()} ${hh}:${mm}`;
+}
+
+function parseResetTimestampMs(resetAtIso: string | null | undefined): number | null {
+  if (!resetAtIso) {
+    return null;
+  }
+  const targetMs = Date.parse(resetAtIso);
+  return Number.isFinite(targetMs) ? targetMs : null;
+}
+
+function resolveFallbackResetText(resetAtIso: string | null | undefined, resetAtRaw?: string | null): string {
+  // 旧フォーマットキャッシュ (resetAt に生文字列のみ保存) への後方互換フォールバック
+  return resetAtRaw?.trim() || resetAtIso?.trim() || "";
+}
+
+export function formatResetDisplay(
+  resetAtIso: string | null | undefined,
+  resetAtRaw?: string | null,
+  nowMs: number = Date.now(),
+): string {
+  const targetMs = parseResetTimestampMs(resetAtIso);
+  if (targetMs !== null) {
+    const diffMs = targetMs - nowMs;
+    if (diffMs <= 0) {
+      return "リセット済み";
+    }
+    return `あと ${formatCountdownDuration(diffMs)} (${formatAbsoluteHint(targetMs, nowMs)})`;
+  }
+  const rawTrimmed = resolveFallbackResetText(resetAtIso, resetAtRaw);
+  if (rawTrimmed) {
+    if (rawTrimmed.toLowerCase() === "quota available") {
+      return "枠あり (リセット不要)";
+    }
+    return `不明 (${rawTrimmed})`;
+  }
+  return "-";
+}
+
+export function formatResetCompact(
+  resetAtIso: string | null | undefined,
+  resetAtRaw?: string | null,
+  nowMs: number = Date.now(),
+): string {
+  const targetMs = parseResetTimestampMs(resetAtIso);
+  if (targetMs !== null) {
+    const diffMs = targetMs - nowMs;
+    if (diffMs <= 0) {
+      return "リセット済";
+    }
+    return `あと ${formatCountdownDuration(diffMs)}`;
+  }
+  const rawTrimmed = resolveFallbackResetText(resetAtIso, resetAtRaw);
+  if (rawTrimmed) {
+    if (rawTrimmed.toLowerCase() === "quota available") {
+      return "";
+    }
+    return "不明";
+  }
+  return "";
+}
+
+function renderBucketSection(title: string, bucket: UsageBucket | null, nowMs: number): string[] {
   if (!bucket) {
     return [`### ${title}`, "- データなし", ""];
   }
+  const staleSuffix = bucket.stale ? " ⚠️ [前回値 / Stale]" : "";
   const bar = renderProgressBar(bucket.remainingPercent, 18);
   const remText = formatPercent(bucket.remainingPercent);
   const usedText = formatPercent(bucket.usedPercent);
-  const lines = [`### ${title}`, `\`${bar}\` **${remText} left** (${usedText} used)`];
-  if (bucket.resetAt) {
-    lines.push(`- リセット: \`${bucket.resetAt}\``);
+  const lines = [`### ${title}${staleSuffix}`, `\`${bar}\` **${remText} left** (${usedText} used)`];
+  const resetText = formatResetDisplay(bucket.resetAt, bucket.resetAtRaw, nowMs);
+  if (resetText !== "-") {
+    lines.push(`- リセット: \`${resetText}\``);
+  }
+  if (bucket.stale && bucket.updatedAt) {
+    lines.push(
+      `- 前回取得: ${formatRelativeTimeJa(bucket.updatedAt, nowMs)} (${formatLocalTimestamp(bucket.updatedAt)})`,
+    );
   }
   if (bucket.detail) {
     lines.push(`- 対象モデル: ${bucket.detail}`);
@@ -86,27 +220,38 @@ function renderBucketSection(title: string, bucket: UsageBucket | null): string[
   return lines;
 }
 
-export function getStatusBadgeLabel(record: ServiceUsageRecord, isCacheAged: boolean): string {
-  if (record.status === "error") {
+export function getStatusBadgeLabel(
+  record: ServiceUsageRecord,
+  staleAfterMinutes: number = 60,
+  nowMs: number = Date.now(),
+): string {
+  const effective = getEffectiveServiceStatus(record, staleAfterMinutes, nowMs);
+  if (effective === "error") {
     return "Error";
   }
-  if (record.status === "stale" || isCacheAged) {
+  if (effective === "stale") {
     return "Stale";
   }
   return "OK";
 }
 
-export function buildServiceDetailMarkdown(record: ServiceUsageRecord, isCacheAged: boolean = false): string {
+export function buildServiceDetailMarkdown(
+  record: ServiceUsageRecord,
+  staleAfterMinutes: number = 60,
+  nowMs: number = Date.now(),
+): string {
   const lines: string[] = [];
   const planSuffix = record.plan ? ` (${record.plan})` : "";
+  const effectiveStatus = getEffectiveServiceStatus(record, staleAfterMinutes, nowMs);
+
   lines.push(`## ${record.displayName}${planSuffix}`);
   lines.push("");
 
   if (record.status === "stale") {
     lines.push("> ⚠️ **Stale キャッシュ表示中**: 直近の更新に失敗したため前回の取得結果を表示しています。");
     lines.push("");
-  } else if (isCacheAged && record.status === "ok") {
-    lines.push("> 🕒 **キャッシュが古くなっています**: `Cmd+R` で最新データを再取得できます。");
+  } else if (effectiveStatus === "stale" && record.status === "ok") {
+    lines.push("> 🕒 **キャッシュが古くなっています (Stale)**: `Cmd+R` で最新データを再取得できます。");
     lines.push("");
   }
 
@@ -124,9 +269,15 @@ export function buildServiceDetailMarkdown(record: ServiceUsageRecord, isCacheAg
 
   if (record.sessionUsage || record.weeklyUsage) {
     lines.push(
-      ...renderBucketSection(`Session / Short Window (${record.sessionUsage?.label ?? "5h"})`, record.sessionUsage),
+      ...renderBucketSection(
+        `Session / Short Window (${record.sessionUsage?.label ?? "5h"})`,
+        record.sessionUsage,
+        nowMs,
+      ),
     );
-    lines.push(...renderBucketSection(`Weekly Limit (${record.weeklyUsage?.label ?? "Weekly"})`, record.weeklyUsage));
+    lines.push(
+      ...renderBucketSection(`Weekly Limit (${record.weeklyUsage?.label ?? "Weekly"})`, record.weeklyUsage, nowMs),
+    );
   } else if (!record.error) {
     lines.push("利用枠データがありません。`Refresh All Services` を実行してください。");
     lines.push("");
@@ -144,8 +295,12 @@ export function buildServiceDetailMarkdown(record: ServiceUsageRecord, isCacheAg
       lines.push(`- **${group}**`);
       for (const item of items) {
         const bar = renderProgressBar(item.remainingPercent, 10);
-        const resetPart = item.resetAt ? ` · ${item.resetAt}` : "";
-        lines.push(`  - ${item.label}: \`${bar}\` **${formatPercent(item.remainingPercent)} left**${resetPart}`);
+        const compactReset = formatResetCompact(item.resetAt, item.resetAtRaw, nowMs);
+        const resetPart = compactReset ? ` · ${compactReset}` : "";
+        const staleTag = item.stale ? " [Stale]" : "";
+        lines.push(
+          `  - ${item.label}: \`${bar}\` **${formatPercent(item.remainingPercent)} left**${resetPart}${staleTag}`,
+        );
       }
     }
     lines.push("");
@@ -154,17 +309,26 @@ export function buildServiceDetailMarkdown(record: ServiceUsageRecord, isCacheAg
   return lines.join("\n");
 }
 
-export function buildClipboardSummary(record: ServiceUsageRecord): string {
+export function buildClipboardSummary(
+  record: ServiceUsageRecord,
+  staleAfterMinutes: number = 60,
+  nowMs: number = Date.now(),
+): string {
+  const effectiveStatus = getEffectiveServiceStatus(record, staleAfterMinutes, nowMs);
   const parts: string[] = [
-    `${record.displayName}${record.plan ? ` (${record.plan})` : ""} [${record.status.toUpperCase()}]`,
+    `${record.displayName}${record.plan ? ` (${record.plan})` : ""} [${effectiveStatus.toUpperCase()}]`,
   ];
   if (record.sessionUsage) {
-    const reset = record.sessionUsage.resetAt ? ` (reset: ${record.sessionUsage.resetAt})` : "";
-    parts.push(`Session: ${formatPercent(record.sessionUsage.remainingPercent)} left${reset}`);
+    const resetStr = formatResetCompact(record.sessionUsage.resetAt, record.sessionUsage.resetAtRaw, nowMs);
+    const reset = resetStr ? ` (reset: ${resetStr})` : "";
+    const staleTag = record.sessionUsage.stale ? " [Stale]" : "";
+    parts.push(`Session: ${formatPercent(record.sessionUsage.remainingPercent)} left${reset}${staleTag}`);
   }
   if (record.weeklyUsage) {
-    const reset = record.weeklyUsage.resetAt ? ` (reset: ${record.weeklyUsage.resetAt})` : "";
-    parts.push(`Weekly: ${formatPercent(record.weeklyUsage.remainingPercent)} left${reset}`);
+    const resetStr = formatResetCompact(record.weeklyUsage.resetAt, record.weeklyUsage.resetAtRaw, nowMs);
+    const reset = resetStr ? ` (reset: ${resetStr})` : "";
+    const staleTag = record.weeklyUsage.stale ? " [Stale]" : "";
+    parts.push(`Weekly: ${formatPercent(record.weeklyUsage.remainingPercent)} left${reset}${staleTag}`);
   }
   if (record.error) {
     parts.push(`Error: ${record.error.code} - ${record.error.message}`);
@@ -182,11 +346,23 @@ export function getPrimaryRemainingPercent(record: ServiceUsageRecord): number |
   return null;
 }
 
-export function buildMenuBarTitle(services: ServiceUsageRecord[]): string {
+export function buildMenuBarTitle(
+  services: ServiceUsageRecord[],
+  staleAfterMinutes: number = 60,
+  nowMs: number = Date.now(),
+): string {
   const values: number[] = [];
+  let hasStale = false;
+  let hasError = false;
+
   for (const svc of services) {
-    if (svc.status === "error") {
+    const effective = getEffectiveServiceStatus(svc, staleAfterMinutes, nowMs);
+    if (effective === "error") {
+      hasError = true;
       continue;
+    }
+    if (effective === "stale") {
+      hasStale = true;
     }
     if (svc.sessionUsage) {
       values.push(svc.sessionUsage.remainingPercent);
@@ -196,8 +372,8 @@ export function buildMenuBarTitle(services: ServiceUsageRecord[]): string {
     }
   }
   if (values.length === 0) {
-    return "AI --";
+    return hasError ? "AI !" : "AI --";
   }
   const minVal = Math.min(...values);
-  return `AI ${formatPercent(minVal)}`;
+  return hasStale ? `AI ${formatPercent(minVal)} ⚠` : `AI ${formatPercent(minVal)}`;
 }

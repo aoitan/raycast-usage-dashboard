@@ -1,7 +1,12 @@
 import unittest
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from collector.parsers import parse_agy_usage, parse_claude_usage, parse_codex_status
+from collector.time_utils import normalize_reset_at
 from collector.vt_screen import render_vt_screen, sanitize_snippet
+
+REF_DT = datetime(2026, 11, 24, 1, 0, tzinfo=ZoneInfo("Asia/Tokyo"))
 
 
 class TestVTScreenAndSanitize(unittest.TestCase):
@@ -54,6 +59,63 @@ class TestVTScreenAndSanitize(unittest.TestCase):
         sanitized = sanitize_snippet(long_text, max_len=2500)
         self.assertLessEqual(len(sanitized), 2500)
 
+    def test_sanitize_snippet_redacts_wrapped_tokens_across_120_cols(self):
+        tok_ant = "sk-ant-" + "api03-" + ("A1b2C3d4E5" * 12)
+        wrapped_ant = tok_ant[:115] + "\n" + tok_ant[115:]
+        opaque_tok = "tok_live_" + ("Z9y8X7w6V5" * 13)
+        wrapped_opaque = "API Key: " + opaque_tok[:110] + "\n" + opaque_tok[110:]
+        raw = (
+            f"Bearer {wrapped_ant}\n"
+            f"{wrapped_opaque}\n"
+            "Auth token: none\n"
+            "5h limit: [██████████] 50% left\n"
+        )
+        sanitized = sanitize_snippet(raw, max_len=2500)
+        self.assertNotIn(tok_ant[115:], sanitized)
+        self.assertNotIn(opaque_tok[110:], sanitized)
+        self.assertNotIn("sk-ant-", sanitized)
+        self.assertIn("Auth token: none", sanitized)
+        self.assertIn("5h limit:", sanitized)
+
+
+class TestTimeNormalization(unittest.TestCase):
+    def test_normalize_reset_at_formats_and_unknowns(self):
+        self.assertEqual(
+            normalize_reset_at("in 3h", REF_DT),
+            "2026-11-24T04:00:00+09:00",
+        )
+        self.assertEqual(
+            normalize_reset_at("Refreshes in 4h 58m", REF_DT),
+            "2026-11-24T05:58:00+09:00",
+        )
+        self.assertEqual(
+            normalize_reset_at("in 2 hours 54 minutes", REF_DT),
+            "2026-11-24T03:54:00+09:00",
+        )
+        # 02:00 after 01:00 -> same day; 00:30 after 01:00 -> next day
+        self.assertEqual(
+            normalize_reset_at("02:00", REF_DT),
+            "2026-11-24T02:00:00+09:00",
+        )
+        self.assertEqual(
+            normalize_reset_at("00:30", REF_DT),
+            "2026-11-25T00:30:00+09:00",
+        )
+        self.assertEqual(
+            normalize_reset_at("17:55 on 26 Nov", REF_DT),
+            "2026-11-26T17:55:00+09:00",
+        )
+        self.assertEqual(
+            normalize_reset_at("Nov 28, 3pm (Asia/Tokyo)", REF_DT),
+            "2026-11-28T15:00:00+09:00",
+        )
+        self.assertEqual(
+            normalize_reset_at("Nov 28 at 10:59am (Asia/Tokyo)", REF_DT),
+            "2026-11-28T10:59:00+09:00",
+        )
+        self.assertIsNone(normalize_reset_at("soonish", REF_DT))
+        self.assertIsNone(normalize_reset_at("Quota available", REF_DT))
+
 
 class TestCodexParser(unittest.TestCase):
     def test_parse_codex_live_output(self):
@@ -70,18 +132,21 @@ class TestCodexParser(unittest.TestCase):
   5h limit:            [███████░░░░░░░░░░░░░] 35% left (resets 02:00)
   Weekly limit:        [██████████░░░░░░░░░░] 52% left (resets 17:55 on 26 Nov)
 """
-        res = parse_codex_status(sample)
+        res = parse_codex_status(sample, reference_dt=REF_DT)
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["plan"], "Plus")
         self.assertIsNotNone(res["sessionUsage"])
         self.assertEqual(res["sessionUsage"]["remainingPercent"], 35.0)
         self.assertEqual(res["sessionUsage"]["usedPercent"], 65.0)
-        self.assertEqual(res["sessionUsage"]["resetAt"], "02:00")
+        self.assertEqual(res["sessionUsage"]["resetAt"], "2026-11-24T02:00:00+09:00")
+        self.assertEqual(res["sessionUsage"]["resetAtRaw"], "02:00")
         self.assertIsNotNone(res["weeklyUsage"])
         self.assertEqual(res["weeklyUsage"]["remainingPercent"], 52.0)
         self.assertEqual(res["weeklyUsage"]["usedPercent"], 48.0)
-        self.assertEqual(res["weeklyUsage"]["resetAt"], "17:55 on 26 Nov")
-        self.assertEqual(res["resetAt"], "02:00")
+        self.assertEqual(res["weeklyUsage"]["resetAt"], "2026-11-26T17:55:00+09:00")
+        self.assertEqual(res["weeklyUsage"]["resetAtRaw"], "17:55 on 26 Nov")
+        self.assertEqual(res["resetAt"], "2026-11-24T02:00:00+09:00")
+        self.assertEqual(res["resetAtRaw"], "02:00")
         self.assertNotIn("user@example.com", res["rawSnippet"])
         self.assertNotIn("11111111-2222-3333-4444-555555555555", res["rawSnippet"])
 
@@ -91,12 +156,13 @@ class TestCodexParser(unittest.TestCase):
   5h limit:            [████░░░░░░░░░░░░░░░░] 18.5% used (resets in 3h 12m)
   Weekly limit:        [██████████████░░░░░░] 70.25% used (resets 09:00 on 30 Nov)
 """
-        res = parse_codex_status(sample)
+        res = parse_codex_status(sample, reference_dt=REF_DT)
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["plan"], "Pro")
         self.assertEqual(res["sessionUsage"]["usedPercent"], 18.5)
         self.assertEqual(res["sessionUsage"]["remainingPercent"], 81.5)
-        self.assertEqual(res["sessionUsage"]["resetAt"], "in 3h 12m")
+        self.assertEqual(res["sessionUsage"]["resetAt"], "2026-11-24T04:12:00+09:00")
+        self.assertEqual(res["sessionUsage"]["resetAtRaw"], "in 3h 12m")
         self.assertEqual(res["weeklyUsage"]["usedPercent"], 70.25)
         self.assertEqual(res["weeklyUsage"]["remainingPercent"], 29.75)
 
@@ -159,25 +225,79 @@ GEMINI 4 ARGON
     [██████████████████████████████████████████████████] 100.00%
     Quota available
 """
-        res = parse_agy_usage(sample)
+        res = parse_agy_usage(sample, reference_dt=REF_DT)
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["plan"], "Antigravity")
         self.assertIsNotNone(res["sessionUsage"])
         self.assertEqual(res["sessionUsage"]["remainingPercent"], 99.45)
         self.assertEqual(res["sessionUsage"]["usedPercent"], 0.55)
-        self.assertEqual(res["sessionUsage"]["resetAt"], "Refreshes in 4h 58m")
+        self.assertEqual(res["sessionUsage"]["resetAt"], "2026-11-24T05:58:00+09:00")
+        self.assertEqual(res["sessionUsage"]["resetAtRaw"], "Refreshes in 4h 58m")
 
         self.assertIsNotNone(res["weeklyUsage"])
         self.assertEqual(res["weeklyUsage"]["remainingPercent"], 95.28)
         self.assertEqual(res["weeklyUsage"]["usedPercent"], 4.72)
-        self.assertEqual(res["weeklyUsage"]["resetAt"], "Refreshes in 135h 20m")
+        self.assertEqual(res["weeklyUsage"]["resetAt"], "2026-11-29T16:20:00+09:00")
+        self.assertEqual(res["weeklyUsage"]["resetAtRaw"], "Refreshes in 135h 20m")
 
-        self.assertEqual(res["resetAt"], "Refreshes in 4h 58m")
+        self.assertEqual(res["resetAt"], "2026-11-24T05:58:00+09:00")
+        self.assertEqual(res["resetAtRaw"], "Refreshes in 4h 58m")
         self.assertEqual(len(res["extraQuotas"]), 3)
         groups = [q["group"] for q in res["extraQuotas"]]
         self.assertIn("CLAUDE AND GPT MODELS", groups)
         self.assertIn("GEMINI 4 ARGON", groups)
         self.assertNotIn("user@example.com", res["rawSnippet"])
+
+    def test_parse_agy_does_not_promote_other_group_or_steal_next_heading(self):
+        # 1) Gemini 5h missing while Claude/GPT 5h is 99% -> sessionUsage must remain None (not 99%)
+        # 2) Weekly heading missing percentage before Five Hour Limit 70% -> weeklyUsage must remain None (not 70%)
+        sample = """
+└ Models & Quota
+GEMINI MODELS
+  Weekly Limit Remaining
+    (loading...)
+  Five Hour Limit Remaining
+    [██████████████░░░░░░] 70.00%
+    Refreshes in 2h 0m
+CLAUDE AND GPT MODELS
+  Five Hour Limit Remaining
+    [███████████████████░] 99.00%
+    Quota available
+"""
+        res = parse_agy_usage(sample, reference_dt=REF_DT)
+        self.assertEqual(res["status"], "ok")
+        self.assertIsNone(res["weeklyUsage"])
+        self.assertIsNotNone(res["sessionUsage"])
+        self.assertEqual(res["sessionUsage"]["remainingPercent"], 70.0)
+
+        sample_no_gemini_5h = """
+└ Models & Quota
+GEMINI MODELS
+  Weekly Limit Remaining
+    [████████████████░░░░] 80.00%
+    Refreshes in 10h 0m
+CLAUDE AND GPT MODELS
+  Five Hour Limit Remaining
+    [███████████████████░] 99.00%
+    Quota available
+"""
+        res2 = parse_agy_usage(sample_no_gemini_5h, reference_dt=REF_DT)
+        self.assertEqual(res2["status"], "ok")
+        self.assertIsNone(res2["sessionUsage"])
+        self.assertEqual(res2["weeklyUsage"]["remainingPercent"], 80.0)
+        self.assertEqual(len(res2["extraQuotas"]), 1)
+        self.assertEqual(res2["extraQuotas"][0]["group"], "CLAUDE AND GPT MODELS")
+
+        sample_only_claude_group = """
+└ Models & Quota
+CLAUDE AND GPT MODELS
+  Five Hour Limit Remaining
+    [███████████████████░] 99.00%
+    Quota available
+"""
+        res3 = parse_agy_usage(sample_only_claude_group, reference_dt=REF_DT)
+        self.assertEqual(res3["status"], "error")
+        self.assertEqual(res3["error"]["code"], "PARSE_ERROR")
 
     def test_parse_agy_partial_groups_and_quota_available(self):
         sample = """
@@ -236,18 +356,21 @@ class TestClaudeParser(unittest.TestCase):
         res = parse_claude_usage(
             sample,
             auth_status={"loggedIn": True, "subscriptionType": "pro"},
+            reference_dt=REF_DT,
         )
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["plan"], "Pro")
         self.assertIsNotNone(res["sessionUsage"])
         self.assertEqual(res["sessionUsage"]["usedPercent"], 28.0)
         self.assertEqual(res["sessionUsage"]["remainingPercent"], 72.0)
-        self.assertEqual(res["sessionUsage"]["resetAt"], "in 2 hours 54 minutes")
+        self.assertEqual(res["sessionUsage"]["resetAt"], "2026-11-24T03:54:00+09:00")
+        self.assertEqual(res["sessionUsage"]["resetAtRaw"], "in 2 hours 54 minutes")
 
         self.assertIsNotNone(res["weeklyUsage"])
         self.assertEqual(res["weeklyUsage"]["usedPercent"], 41.0)
         self.assertEqual(res["weeklyUsage"]["remainingPercent"], 59.0)
-        self.assertEqual(res["weeklyUsage"]["resetAt"], "Nov 28, 3pm (Asia/Tokyo)")
+        self.assertEqual(res["weeklyUsage"]["resetAt"], "2026-11-28T15:00:00+09:00")
+        self.assertEqual(res["weeklyUsage"]["resetAtRaw"], "Nov 28, 3pm (Asia/Tokyo)")
 
         self.assertEqual(len(res["extraQuotas"]), 1)
         self.assertEqual(res["extraQuotas"][0]["label"], "Current week (Sonnet only)")
@@ -276,17 +399,20 @@ class TestClaudeParser(unittest.TestCase):
         res = parse_claude_usage(
             sample,
             auth_status={"loggedIn": True, "subscriptionType": "pro"},
+            reference_dt=REF_DT,
         )
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["plan"], "Pro")
         self.assertIsNotNone(res["sessionUsage"])
         self.assertEqual(res["sessionUsage"]["usedPercent"], 0.0)
         self.assertEqual(res["sessionUsage"]["remainingPercent"], 100.0)
-        self.assertEqual(res["sessionUsage"]["resetAt"], "8:49am (Asia/Tokyo)")
+        self.assertEqual(res["sessionUsage"]["resetAt"], "2026-11-24T08:49:00+09:00")
+        self.assertEqual(res["sessionUsage"]["resetAtRaw"], "8:49am (Asia/Tokyo)")
         self.assertIsNotNone(res["weeklyUsage"])
         self.assertEqual(res["weeklyUsage"]["usedPercent"], 2.0)
         self.assertEqual(res["weeklyUsage"]["remainingPercent"], 98.0)
-        self.assertEqual(res["weeklyUsage"]["resetAt"], "Nov 28 at 10:59am (Asia/Tokyo)")
+        self.assertEqual(res["weeklyUsage"]["resetAt"], "2026-11-28T10:59:00+09:00")
+        self.assertEqual(res["weeklyUsage"]["resetAtRaw"], "Nov 28 at 10:59am (Asia/Tokyo)")
         self.assertEqual(res["extraQuotas"], [])
 
     def test_parse_claude_left_variant_and_no_weekly(self):
@@ -295,12 +421,13 @@ class TestClaudeParser(unittest.TestCase):
    [████████░░░░░░░░░░░░] 60% left
    Resets 4:00pm (Asia/Tokyo)
 """
-        res = parse_claude_usage(sample, fallback_plan="Claude Max")
+        res = parse_claude_usage(sample, fallback_plan="Claude Max", reference_dt=REF_DT)
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["plan"], "Claude Max")
         self.assertEqual(res["sessionUsage"]["remainingPercent"], 60.0)
         self.assertEqual(res["sessionUsage"]["usedPercent"], 40.0)
-        self.assertEqual(res["sessionUsage"]["resetAt"], "4:00pm (Asia/Tokyo)")
+        self.assertEqual(res["sessionUsage"]["resetAt"], "2026-11-24T16:00:00+09:00")
+        self.assertEqual(res["sessionUsage"]["resetAtRaw"], "4:00pm (Asia/Tokyo)")
         self.assertIsNone(res["weeklyUsage"])
 
     def test_parse_claude_unauthenticated_session_cost_view(self):
