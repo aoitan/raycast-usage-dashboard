@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect subscription usage from Claude Code, Codex CLI, and Antigravity CLI (agy)."""
+"""Collect subscription usage from Claude Code, Codex CLI, and Antigravity CLI (agy) without PTY."""
 
 import argparse
 import atexit
@@ -26,20 +26,21 @@ from collector.parsers import (
     SERVICE_METADATA,
     _error_record,
     _make_bucket,
+    _normalize_claude_plan,
     parse_agy_usage,
     parse_claude_usage,
-    parse_codex_status,
+    parse_codex_rate_limits,
     sanitize_record,
 )
-from collector.pty_runner import (
+from collector.process_runner import (
     SHUTDOWN_EVENT,
     build_child_env,
     resolve_binary,
-    run_pty_command,
-    run_short_command,
+    run_cli_command,
+    run_jsonrpc_session,
     terminate_all_active_pgids,
 )
-from collector.vt_screen import sanitize_snippet
+from collector.sanitizer import sanitize_snippet
 
 DEFAULT_OUTPUT_PATH = Path.home() / ".cache" / "ai-usage" / "status.json"
 ALL_SERVICES = ("claude", "codex", "gemini")
@@ -58,15 +59,15 @@ def validate_usage_bucket(bucket: Any, require_group: bool = False) -> bool:
         return False
     if not isinstance(bucket.get("label"), str) or not bucket["label"].strip():
         return False
-    if not _is_valid_percent(bucket.get("usedPercent")):
+    if not _is_valid_percent(bucket.get("usedPercent")) or not _is_valid_percent(bucket.get("remainingPercent")):
         return False
-    if not _is_valid_percent(bucket.get("remainingPercent")):
+    if bucket.get("resetAt") is not None and not isinstance(bucket.get("resetAt"), str):
         return False
-    reset_at = bucket.get("resetAt")
-    if reset_at is not None and not isinstance(reset_at, str):
+    if bucket.get("resetAtRaw") is not None and not isinstance(bucket.get("resetAtRaw"), str):
         return False
-    reset_raw = bucket.get("resetAtRaw")
-    if reset_raw is not None and not isinstance(reset_raw, str):
+    if bucket.get("updatedAt") is not None and not isinstance(bucket.get("updatedAt"), str):
+        return False
+    if bucket.get("stale") is not None and not isinstance(bucket.get("stale"), bool):
         return False
     if require_group and (not isinstance(bucket.get("group"), str) or not bucket["group"].strip()):
         return False
@@ -76,28 +77,29 @@ def validate_usage_bucket(bucket: Any, require_group: bool = False) -> bool:
 def validate_service_record(record: Any) -> bool:
     if not isinstance(record, dict):
         return False
-    if record.get("service") not in ALL_SERVICES:
+    svc = record.get("service")
+    if svc not in ALL_SERVICES:
         return False
     if record.get("status") not in ("ok", "stale", "error"):
         return False
-    for field in ("displayName", "sourceCli", "lastAttemptAt", "usageUrl"):
-        if not isinstance(record.get(field), str) or not record[field].strip():
+    for key in ("displayName", "sourceCli", "usageUrl", "lastAttemptAt", "rawSnippet"):
+        if not isinstance(record.get(key), str):
             return False
-    if record.get("updatedAt") is not None and not isinstance(record.get("updatedAt"), str):
-        return False
     if record.get("plan") is not None and not isinstance(record.get("plan"), str):
         return False
-    if record.get("sessionUsage") is not None and not validate_usage_bucket(record.get("sessionUsage")):
+    if record.get("updatedAt") is not None and not isinstance(record.get("updatedAt"), str):
         return False
-    if record.get("weeklyUsage") is not None and not validate_usage_bucket(record.get("weeklyUsage")):
+    if record.get("resetAt") is not None and not isinstance(record.get("resetAt"), str):
+        return False
+    if record.get("resetAtRaw") is not None and not isinstance(record.get("resetAtRaw"), str):
+        return False
+    if record.get("sessionUsage") is not None and not validate_usage_bucket(record["sessionUsage"]):
+        return False
+    if record.get("weeklyUsage") is not None and not validate_usage_bucket(record["weeklyUsage"]):
         return False
     extra = record.get("extraQuotas")
-    if extra is not None:
-        if not isinstance(extra, list):
-            return False
-        for item in extra:
-            if not validate_usage_bucket(item, require_group=True):
-                return False
+    if not isinstance(extra, list) or not all(validate_usage_bucket(q, require_group=True) for q in extra):
+        return False
     err = record.get("error")
     if err is not None:
         if not isinstance(err, dict) or not isinstance(err.get("code"), str) or not isinstance(err.get("message"), str):
@@ -112,31 +114,30 @@ def cache_file_lock(output_path: Path) -> Iterator[None]:
     lock_path = output_path.parent / f".{output_path.name}.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.chmod(lock_path, 0o600)
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
         try:
+            yield
+        finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    finally:
+        os.close(fd)
 
 
-def _quarantine_corrupt_cache(path: Path) -> None:
+def _quarantine_corrupt_cache(path: Path) -> Optional[Path]:
     if not path.exists():
-        return
-    stamp = f"{int(time.time())}.{os.getpid()}"
-    quarantine_path = path.parent / f"status.corrupt.{stamp}.json"
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    corrupt_path = path.parent / f"{path.stem}.corrupt.{stamp}.{os.getpid()}{path.suffix}"
     try:
-        raw = path.read_bytes()
-        fd = os.open(str(quarantine_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, raw)
-        finally:
-            os.close(fd)
-        os.chmod(quarantine_path, 0o600)
+        os.replace(str(path), str(corrupt_path))
+        os.chmod(corrupt_path, 0o600)
+        return corrupt_path
     except OSError:
-        pass
+        return None
 
 
 def load_valid_existing_records(path: Path) -> Dict[str, Dict[str, Any]]:
@@ -301,91 +302,7 @@ def merge_service_result(
     return sanitize_record(merged)
 
 
-def resolve_claude_workdir(
-    workdir: Optional[str] = None,
-    claude_json_path: Optional[Path] = None,
-) -> str:
-    """Resolve an existing trusted working directory for Claude CLI without modifying config."""
-    if workdir:
-        expanded = os.path.expanduser(workdir)
-        if os.path.isdir(expanded):
-            return expanded
-
-    cfg_path = claude_json_path or (Path.home() / ".claude.json")
-    trusted_dirs: List[str] = []
-    try:
-        if cfg_path.exists():
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            projects = data.get("projects")
-            if isinstance(projects, dict):
-                for proj_path, meta in projects.items():
-                    if (
-                        isinstance(proj_path, str)
-                        and isinstance(meta, dict)
-                        and meta.get("hasTrustDialogAccepted") is True
-                        and os.path.isdir(proj_path)
-                    ):
-                        trusted_dirs.append(proj_path)
-    except Exception:
-        trusted_dirs = []
-
-    try:
-        cwd_now = os.getcwd()
-    except OSError:
-        cwd_now = ""
-
-    if trusted_dirs:
-        if cwd_now and os.path.isdir(cwd_now):
-            if cwd_now in trusted_dirs:
-                return cwd_now
-            cwd_real = os.path.realpath(cwd_now)
-            for trusted in trusted_dirs:
-                if os.path.realpath(trusted) == cwd_real:
-                    return trusted
-
-        home_resolved = Path.home().resolve()
-
-        def _sort_key(path_str: str) -> tuple:
-            is_scratch = "Library/Application Support/Claude/scratch-workspaces" in path_str
-            try:
-                Path(path_str).resolve().relative_to(home_resolved)
-                not_under_home = False
-            except ValueError:
-                not_under_home = True
-            return (is_scratch, not_under_home, len(Path(path_str).parts), path_str)
-
-        return sorted(trusted_dirs, key=_sort_key)[0]
-
-    if cwd_now and cwd_now != "/" and os.path.isdir(cwd_now):
-        return cwd_now
-    return str(Path.home())
-
-
-def _read_claude_fallback_plan() -> Optional[str]:
-    claude_json = Path.home() / ".claude.json"
-    try:
-        if not claude_json.exists():
-            return None
-        data = json.loads(claude_json.read_text(encoding="utf-8"))
-        oauth = data.get("oauthAccount")
-        if isinstance(oauth, dict):
-            org_type = oauth.get("organizationType")
-            if org_type == "claude_pro":
-                return "Claude Pro"
-            if org_type == "claude_max":
-                return "Claude Max"
-            if isinstance(org_type, str) and org_type:
-                return org_type
-    except Exception:
-        pass
-    return None
-
-
-def collect_claude(
-    timeout_sec: float = 15.0,
-    bin_override: Optional[str] = None,
-    workdir: Optional[str] = None,
-) -> Dict[str, Any]:
+def collect_claude(timeout_sec: float = 15.0, bin_override: Optional[str] = None) -> Dict[str, Any]:
     binary = resolve_binary("claude", override=bin_override or os.environ.get("AI_USAGE_CLAUDE_BIN"))
     if not binary:
         return _error_record(
@@ -395,50 +312,33 @@ def collect_claude(
             "",
         )
 
-    cwd = resolve_claude_workdir(workdir=workdir or os.environ.get("AI_USAGE_CLAUDE_WORKDIR"))
-    fallback_plan = _read_claude_fallback_plan()
-    auth_status: Optional[Dict[str, Any]] = None
     env = build_child_env(binary)
+    auth_status: Optional[Dict[str, Any]] = None
 
     try:
-        _, stdout, stderr = run_short_command([binary, "auth", "status"], env=env, timeout_sec=5.0)
-        raw_auth = (stdout or stderr or "").strip()
+        auth_res = run_cli_command([binary, "auth", "status"], env=env, timeout_sec=min(timeout_sec, 5.0), cwd="/")
+        raw_auth = (auth_res.stdout or auth_res.stderr or "").strip()
         if raw_auth.startswith("{"):
-            auth_status = json.loads(raw_auth)
+            parsed_auth = json.loads(raw_auth)
+            if isinstance(parsed_auth, dict):
+                auth_status = parsed_auth
     except Exception:
         auth_status = None
+
+    plan_hint = _normalize_claude_plan(auth_status)
 
     if auth_status and auth_status.get("loggedIn") is False:
         return parse_claude_usage(
             "Auth status: loggedIn=false (claude auth login required)",
             auth_status=auth_status,
-            fallback_plan=fallback_plan,
         )
 
     try:
-        run_res = run_pty_command(
-            [binary],
-            slash_cmd="/usage",
-            cwd=cwd,
+        cli_res = run_cli_command(
+            [binary, "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
+            env=env,
             timeout_sec=timeout_sec,
-            rows=55,
-            cols=120,
-            min_boot_wait_sec=2.5,
-            ready_pred=lambda s: "Claude Code" in s or "❯" in s or "/effort" in s,
-            blocking_pred=lambda s: "do you trust the files" in s.lower() or "trust this folder" in s.lower(),
-            complete_pred=lambda s: (
-                "Current session" in s
-                and "Current week" in s
-                and s.count("%") >= 2
-                and ("Resets" in s or "Esc to cancel" in s)
-            ),
-            partial_pred=lambda s: (
-                ("Current session" in s or "Current week" in s)
-                and "%" in s
-                and ("Resets" in s or "Esc to cancel" in s)
-            ),
-            post_slash_settle_sec=1.5,
-            partial_settle_sec=2.5,
+            cwd="/",
         )
     except Exception as exc:
         return _error_record(
@@ -446,26 +346,22 @@ def collect_claude(
             "EXECUTION_ERROR",
             f"Claude Code CLI の実行中にエラーが発生しました ({type(exc).__name__})。Raw Log を確認してください。",
             str(exc),
-            plan=fallback_plan,
+            plan=plan_hint,
         )
 
-    parsed = parse_claude_usage(run_res.screen, auth_status=auth_status, fallback_plan=fallback_plan)
-    if run_res.timed_out and parsed["status"] != "ok" and parsed["error"]["code"] == "PARSE_ERROR":
+    output = cli_res.stdout or cli_res.stderr
+    if cli_res.timed_out:
         return _error_record(
             "claude",
             "TIMEOUT",
-            f"claude /usage が {timeout_sec:.0f} 秒以内に完了しませんでした。",
-            run_res.screen,
-            plan=parsed.get("plan"),
+            f"claude -p /usage が {timeout_sec:.0f} 秒以内に完了しませんでした。",
+            output,
+            plan=plan_hint,
         )
-    return parsed
+    return parse_claude_usage(output, auth_status=auth_status)
 
 
-def collect_codex(
-    timeout_sec: float = 15.0,
-    bin_override: Optional[str] = None,
-    workdir: Optional[str] = None,
-) -> Dict[str, Any]:
+def collect_codex(timeout_sec: float = 15.0, bin_override: Optional[str] = None) -> Dict[str, Any]:
     binary = resolve_binary("codex", override=bin_override or os.environ.get("AI_USAGE_CODEX_BIN"))
     if not binary:
         return _error_record(
@@ -475,53 +371,45 @@ def collect_codex(
             "",
         )
 
-    cwd = os.path.expanduser(workdir) if workdir else os.getcwd()
-    if not os.path.isdir(cwd):
-        cwd = str(Path.home())
-
-    cmd = [
-        binary,
-        "--no-alt-screen",
-        "--no-daemon",
-        "-c",
-        "check_for_update_on_startup=false",
+    env = build_child_env(binary)
+    messages = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "raycast-usage-dashboard", "version": "1.0.0"}},
+        },
+        {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
     ]
+
     try:
-        run_res = run_pty_command(
-            cmd,
-            slash_cmd="/status",
-            cwd=cwd,
+        rpc_res = run_jsonrpc_session(
+            [binary, "app-server"],
+            messages=messages,
+            expect_ids={1, 2},
+            env=env,
             timeout_sec=timeout_sec,
-            rows=55,
-            cols=120,
-            min_boot_wait_sec=2.5,
-            ready_pred=lambda s: "OpenAI Codex" in s and ("Context" in s or "Heads up" in s or "for shortcuts" in s),
-            blocking_pred=lambda s: "Trust this folder?" in s or "Trust and continue" in s,
-            complete_pred=lambda s: "5h limit:" in s and "Weekly limit:" in s and s.count("%") >= 2,
-            partial_pred=lambda s: ("5h limit:" in s or "Weekly limit:" in s) and "%" in s,
-            retry_slash_pred=lambda s: "5h limit:" not in s and "Weekly limit:" not in s,
-            retry_delay_sec=2.5,
-            post_slash_settle_sec=1.5,
-            partial_settle_sec=2.5,
+            cwd="/",
         )
     except Exception as exc:
         return _error_record(
             "codex",
             "EXECUTION_ERROR",
-            f"Codex CLI の実行中にエラーが発生しました ({type(exc).__name__})。Raw Log を確認してください。",
+            f"Codex app-server の実行中にエラーが発生しました ({type(exc).__name__})。Raw Log を確認してください。",
             str(exc),
         )
 
-    parsed = parse_codex_status(run_res.screen)
-    if run_res.timed_out and parsed["status"] != "ok" and parsed["error"]["code"] == "PARSE_ERROR":
+    if rpc_res.timed_out and 2 not in rpc_res.responses:
         return _error_record(
             "codex",
             "TIMEOUT",
-            f"codex /status が {timeout_sec:.0f} 秒以内に完了しませんでした。",
-            run_res.screen,
-            plan=parsed.get("plan"),
+            f"codex app-server が {timeout_sec:.0f} 秒以内に応答しませんでした。",
+            rpc_res.stderr,
         )
-    return parsed
+
+    target_resp = rpc_res.responses.get(2) or rpc_res.responses.get(1)
+    return parse_codex_rate_limits(target_resp, raw_fallback=rpc_res.stderr)
 
 
 def collect_gemini(timeout_sec: float = 15.0, bin_override: Optional[str] = None) -> Dict[str, Any]:
@@ -534,27 +422,13 @@ def collect_gemini(timeout_sec: float = 15.0, bin_override: Optional[str] = None
             "",
         )
 
+    env = build_child_env(binary)
     try:
-        run_res = run_pty_command(
-            [binary],
-            slash_cmd="/usage",
+        cli_res = run_cli_command(
+            [binary, "-p", "/usage"],
+            env=env,
             timeout_sec=timeout_sec,
-            rows=60,
-            cols=120,
-            min_boot_wait_sec=2.5,
-            ready_pred=lambda s: "Antigravity CLI" in s and ("? for shortcuts" in s or "Auto mode:" in s),
-            blocking_pred=lambda s: "Opening authentication page" in s or "Do you want to continue?" in s,
-            complete_pred=lambda s: (
-                "Models & Quota" in s
-                and "GEMINI MODELS" in s
-                and "Weekly Limit Remaining" in s
-                and "Five Hour Limit Remaining" in s
-                and s.count("%") >= 2
-                and ("esc Close" in s or (s.count("Refreshes in") + s.count("Quota available")) >= 2)
-            ),
-            partial_pred=lambda s: "Models & Quota" in s and "%" in s,
-            post_slash_settle_sec=1.8,
-            partial_settle_sec=2.5,
+            cwd="/",
         )
     except Exception as exc:
         return _error_record(
@@ -564,30 +438,27 @@ def collect_gemini(timeout_sec: float = 15.0, bin_override: Optional[str] = None
             str(exc),
         )
 
-    parsed = parse_agy_usage(run_res.screen)
-    if run_res.timed_out and parsed["status"] != "ok" and parsed["error"]["code"] == "PARSE_ERROR":
+    output = cli_res.stdout or cli_res.stderr
+    if cli_res.timed_out:
         return _error_record(
             "gemini",
             "TIMEOUT",
-            f"agy /usage が {timeout_sec:.0f} 秒以内に完了しませんでした。",
-            run_res.screen,
-            plan=parsed.get("plan"),
+            f"agy -p /usage が {timeout_sec:.0f} 秒以内に完了しませんでした。",
+            output,
         )
-    return parsed
+    return parse_agy_usage(output)
 
 
 def collect_services(
     services: List[str],
     output_path: Path,
     timeout_sec: float = 15.0,
-    codex_workdir: Optional[str] = None,
-    claude_workdir: Optional[str] = None,
 ) -> Dict[str, Any]:
     started = time.monotonic()
 
     collectors = {
-        "claude": lambda: collect_claude(timeout_sec=timeout_sec, workdir=claude_workdir),
-        "codex": lambda: collect_codex(timeout_sec=timeout_sec, workdir=codex_workdir),
+        "claude": lambda: collect_claude(timeout_sec=timeout_sec),
+        "codex": lambda: collect_codex(timeout_sec=timeout_sec),
         "gemini": lambda: collect_gemini(timeout_sec=timeout_sec),
     }
 
@@ -710,7 +581,7 @@ def install_signal_handlers() -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Collect AI subscription usage via local CLIs.")
+    parser = argparse.ArgumentParser(description="Collect AI subscription usage via local CLIs without PTY.")
     parser.add_argument(
         "--service",
         action="append",
@@ -726,17 +597,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=15.0,
-        help="Per-CLI PTY timeout in seconds (default: 15)",
-    )
-    parser.add_argument(
-        "--codex-workdir",
-        default=os.environ.get("CODEX_WORKDIR") or None,
-        help="Trusted working directory for Codex CLI",
-    )
-    parser.add_argument(
-        "--claude-workdir",
-        default=os.environ.get("AI_USAGE_CLAUDE_WORKDIR") or None,
-        help="Trusted working directory for Claude Code CLI",
+        help="Per-CLI timeout in seconds (default: 15)",
     )
     parser.add_argument(
         "--json",
@@ -778,8 +639,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             services=targets,
             output_path=output_path,
             timeout_sec=max(5.0, args.timeout),
-            codex_workdir=args.codex_workdir,
-            claude_workdir=args.claude_workdir,
         )
 
     if args.json:

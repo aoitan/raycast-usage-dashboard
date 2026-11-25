@@ -6,21 +6,21 @@ MacBook Air（ノッチあり）でメニューバーアイコンが隠れやす
 
 ## アーキテクチャ
 
-Raycast 起動時のレスポンス速度と安定性を両立するため、**データ収集層（Collector）** と **表示層（Raycast UI）** を分離しています。
+Raycast 起動時のレスポンス速度と安定性を両立するため、**非 PTY データ収集層（Collector）** と **表示層（Raycast UI）** を分離しています。対話端末（PTY）や作業ディレクトリへの暗黙アクセスは行いません。
 
 ```text
-[ローカル CLI 群 (PTY)]
-  ├─ claude (/usage)
-  ├─ codex (/status)
-  └─ agy (/usage)
+[ローカル CLI 群 (非 PTY)]
+  ├─ claude -p "/usage" --output-format json --no-session-persistence
+  ├─ codex app-server (stdio JSON-RPC: account/rateLimits/read)
+  └─ agy -p "/usage" (非 TTY TSV 出力)
          │
-         ▼  並列実行・VT100画面描画・ANSI除去・秘匿情報マスク
+         ▼  並列実行・ANSI除去・秘匿情報マスク・時刻正規化
 [collector/collect_usage.py]
          │
-         ▼  原子的書き込み (0600)
+         ▼  flock 排他・原子的書き込み (0600)
 [~/.cache/ai-usage/status.json]
          │
-         ▼  高速読み込み
+         ▼  高速読み込み・鮮度判定・動的カウントダウン
 [Raycast Extension (src/index.tsx, src/menu-bar.tsx)]
 ```
 
@@ -31,8 +31,8 @@ Raycast 起動時のレスポンス速度と安定性を両立するため、**�
 ```json
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-23T15:59:25Z",
-  "collectorDurationMs": 4744,
+  "generatedAt": "2026-11-25T13:50:00Z",
+  "collectorDurationMs": 2100,
   "services": [
     {
       "service": "codex",
@@ -42,20 +42,22 @@ Raycast 起動時のレスポンス速度と安定性を両立するため、**�
       "status": "ok",
       "sessionUsage": {
         "label": "5h limit",
-        "usedPercent": 65.0,
-        "remainingPercent": 35.0,
-        "resetAt": "02:00"
+        "usedPercent": 7.0,
+        "remainingPercent": 93.0,
+        "resetAt": "2026-11-26T02:18:27+09:00",
+        "resetAtRaw": "2026-11-26T02:18:27+09:00"
       },
       "weeklyUsage": {
         "label": "Weekly limit",
-        "usedPercent": 48.0,
-        "remainingPercent": 52.0,
-        "resetAt": "17:55 on 26 Nov"
+        "usedPercent": 55.0,
+        "remainingPercent": 45.0,
+        "resetAt": "2026-11-26T16:35:00+09:00",
+        "resetAtRaw": "2026-11-26T16:35:00+09:00"
       },
       "extraQuotas": [],
-      "resetAt": "02:00",
-      "updatedAt": "2026-11-23T15:59:25Z",
-      "lastAttemptAt": "2026-11-23T15:59:25Z",
+      "resetAt": "2026-11-26T02:18:27+09:00",
+      "updatedAt": "2026-11-25T13:50:00Z",
+      "lastAttemptAt": "2026-11-25T13:50:00Z",
       "error": null,
       "usageUrl": "https://chatgpt.com/codex/settings/usage",
       "rawSnippet": "..."
@@ -66,16 +68,17 @@ Raycast 起動時のレスポンス速度と安定性を両立するため、**�
 
 ## 対象サービスと実機 CLI 仕様
 
-| サービス (`service`) | 使用 CLI | コマンド | 備考・実機確認済み仕様 |
+| サービス (`service`) | 使用 CLI | 取得方式 | 備考・実機確認済み仕様 |
 | --- | --- | --- | --- |
-| **Claude Code** (`claude`) | `claude` | `auth status` + `/usage` | `claude auth status` で未ログインを検出した場合は PTY を待たず即座に `AUTH_REQUIRED` を返し、`claude auth login` 案内と Web ページ・手動登録フォールバックを提示します。 |
-| **ChatGPT (Codex)** (`codex`) | `codex` | `/status` | 起動時の共有デーモン競合・更新プロンプト回避のため `--no-alt-screen --no-daemon -c check_for_update_on_startup=false` を付与します。未信頼ディレクトリの確認プロンプトが出た場合は自動承認せず `TRUST_PROMPT` として安全停止します。 |
-| **Gemini (Antigravity)** (`gemini`) | `agy` | `/usage` | `gemini-cli` のサブスク廃止に伴い Antigravity CLI (`agy`) を使用します。`GEMINI MODELS` の 5時間枠・週次枠を主指標とし、`CLAUDE AND GPT MODELS` / `GEMINI 4 ARGON` 等は `extraQuotas` に格納します。 |
+| **Claude Code** (`claude`) | `claude` | `auth status` + `-p "/usage" --output-format json --no-session-persistence` | `claude auth status` で未ログインを検出した場合は即座に `AUTH_REQUIRED` を返します（Raycast 環境で不足しがちな `USER`/`LOGNAME` も自動補完）。`What's contributing to your usage?` 以降の診断行は抽出・保存対象外とします。 |
+| **ChatGPT (Codex)** (`codex`) | `codex` | `codex app-server` (`initialize` → `initialized` → `account/rateLimits/read`) | stdin/stdout の JSON-RPC で直接レート制限と Unix 秒のリセット時刻を取得します。`TRUST_PROMPT` 回避や作業ディレクトリ指定は不要です。 |
+| **Gemini (Antigravity)** (`gemini`) | `agy` | `agy -p "/usage"` | 非 TTY 実行時の TSV 出力を解析し、`GEMINI MODELS` の 5時間枠・週次枠を主指標、`CLAUDE AND GPT MODELS` 等を `extraQuotas` に格納します。未使用枠のエポック 0 (`1970-01-01T00:00:00Z`) は `Quota available`（リセット不要）として扱います。 |
 
 ## セキュリティとプライバシー
 
 - 認証トークンやアカウントパスワードをリポジトリ内・キャッシュ内に保存しません。
-- `rawSnippet` には `collector/vt_screen.py` の `sanitize_snippet` により、メールアドレス (`[redacted-email]`)、APIキー/JWT (`[redacted-token]`)、Workspace/Session UUID (`[redacted-id]`) をマスクした上で保存します。
+- 他アプリの作業ディレクトリや `~/.claude.json` の信頼設定へ触れず、`cwd="/"` の非 PTY で完結します。
+- `rawSnippet` には `collector/sanitizer.py` の `sanitize_snippet` により、メールアドレス (`[redacted-email]`)、APIキー/JWT (`[redacted-token]`)、Workspace/Session UUID (`[redacted-id]`) をマスクした上で保存します。
 - `~/.cache/ai-usage/status.json` はパーミッション `0600`（所有者のみ読み書き可）で原子的に書き込みます。
 
 ## セットアップとローカル動作確認
@@ -133,9 +136,8 @@ npm run build:raycast
 
 - **Cache File Path**: 既定値は `~/.cache/ai-usage/status.json`
 - **Collector Script Path (Optional)**: 空欄時は拡張機能バンドル内の `assets/collector/collect_usage.py` を自動使用
-- **Codex Working Directory (Optional)**: Codex CLI 実行時の信頼済み作業ディレクトリ
 - **Stale Threshold (Minutes)**: 古いキャッシュとみなす経過時間（既定 `60` 分）
-- **CLI Timeout (Seconds)**: 各 CLI の PTY タイムアウト秒数（既定 `15` 秒）
+- **CLI Timeout (Seconds)**: 各 CLI のタイムアウト秒数（既定 `15` 秒）
 
 ## 定期自動更新の設定
 
@@ -156,11 +158,11 @@ launchctl load -w ~/Library/LaunchAgents/com.local.ai-usage-collector.plist
 
 ## パーサの調整方法（CLI 出力フォーマット変更時）
 
-各 CLI のアップデートにより TUI の表示文言が変わった場合は、以下の手順で安全に修正できます。
+各 CLI のアップデートにより出力仕様が変わった場合は、以下の手順で安全に修正できます。
 
-1. Raycast 上で該当サービスを選び `Cmd + L`（View Raw Log）で実際の VT100 描画テキストを確認します。
-2. 確認した文字列を [collector/tests/test_parsers.py](collector/tests/test_parsers.py) に新しいテストケースとして追加します。
-3. [collector/parsers.py](collector/parsers.py)（必要であれば [collector/collect_usage.py](collector/collect_usage.py) の `done_pred` / `ready_pred`）を修正します。
+1. Raycast 上で該当サービスを選び `Cmd + L`（View Raw Log）で実際の出力スニペットを確認します。
+2. 確認した文字列・JSON 例を [collector/tests/test_parsers.py](collector/tests/test_parsers.py) に新しいテストケースとして追加します。
+3. [collector/parsers.py](collector/parsers.py)（必要であれば [collector/collect_usage.py](collector/collect_usage.py)）を修正します。
 4. テストとビルドを実行してバンドル側にも反映します:
 
 ```bash
@@ -173,7 +175,7 @@ npm run build:raycast
 
 ## テスト・検証コマンド一覧
 
-- `npm test`: Python ユニットテスト（24件）+ TypeScript ユニットテスト（7件）を一括実行
+- `npm test`: Python ユニットテスト + TypeScript ユニットテストを一括実行
 - `npm run typecheck`: `tsc --noEmit` による型チェック
 - `npm run lint`: ESLint + Prettier チェック（ローカル検証）
 - `npm run lint:store`: Raycast Store 提出用フル検証（公開時は `package.json` の `author` を自身の Raycast ユーザー名に変更してください）

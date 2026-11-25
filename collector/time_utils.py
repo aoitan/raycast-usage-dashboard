@@ -6,6 +6,18 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 _TZ_SUFFIX_RE = re.compile(r"\(([A-Za-z0-9_+:-]+/[A-Za-z0-9_+:-]+|UTC|GMT)\)\s*$")
+_ISO_DATE_TIME_RE = re.compile(
+    r"^\s*(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s+([A-Za-z0-9_+:-]+(?:/[A-Za-z0-9_+:-]+)?))?\s*$"
+)
+_TZ_ABBR_MAP = {
+    "JST": "Asia/Tokyo",
+    "UTC": "UTC",
+    "GMT": "GMT",
+    "PST": "America/Los_Angeles",
+    "PDT": "America/Los_Angeles",
+    "EST": "America/New_York",
+    "EDT": "America/New_York",
+}
 _REL_PREFIX_RE = re.compile(r"^\s*(?:refreshes?\s+in|resets?\s+in|in)\s+(.+?)\s*$", re.IGNORECASE)
 _REL_PART_RE = re.compile(
     r"(\d+)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
@@ -74,8 +86,9 @@ def _to_24h(hour: int, ampm: Optional[str]) -> Optional[int]:
 
 
 def _resolve_tz(name: str, fallback_tz: Optional[tzinfo]) -> Optional[tzinfo]:
+    mapped = _TZ_ABBR_MAP.get(name.upper(), name)
     try:
-        return ZoneInfo(name)
+        return ZoneInfo(mapped)
     except Exception:
         return fallback_tz
 
@@ -99,6 +112,25 @@ def normalize_reset_at(raw_text: Optional[str], reference_dt: Optional[datetime]
             return parsed_iso.isoformat(timespec="seconds")
     except ValueError:
         pass
+
+    # 1b. Space-separated ISO date/time with optional TZ abbreviation: "2026-12-01 05:04 JST"
+    ymd_match = _ISO_DATE_TIME_RE.match(text)
+    if ymd_match:
+        try:
+            tz_name = ymd_match.group(7)
+            tz_val = _resolve_tz(tz_name, ref.tzinfo) if tz_name else ref.tzinfo
+            dt = datetime(
+                int(ymd_match.group(1)),
+                int(ymd_match.group(2)),
+                int(ymd_match.group(3)),
+                int(ymd_match.group(4)),
+                int(ymd_match.group(5)),
+                int(ymd_match.group(6) or 0),
+                tzinfo=tz_val,
+            )
+            return dt.isoformat(timespec="seconds")
+        except ValueError:
+            return None
 
     # 2. Extract optional trailing timezone like "(Asia/Tokyo)"
     target_tz: Optional[tzinfo] = ref.tzinfo

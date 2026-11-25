@@ -151,7 +151,6 @@ export default function Command() {
           service,
           timeoutSeconds,
           collectorScriptPath: prefs.collectorScriptPath,
-          codexWorkdir: prefs.codexWorkdir,
         });
         const next = await reloadFromCache();
         toast.style = Toast.Style.Success;
@@ -168,7 +167,7 @@ export default function Command() {
         setIsRefreshing(false);
       }
     },
-    [cachePath, prefs.codexWorkdir, prefs.collectorScriptPath, reloadFromCache, timeoutSeconds],
+    [cachePath, prefs.collectorScriptPath, reloadFromCache, timeoutSeconds],
   );
 
   const services = cacheState.statusFile?.services ?? [];

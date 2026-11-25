@@ -58,7 +58,6 @@ export interface UsageStatusFile {
 export interface ExtensionPreferences {
   cacheFilePath?: string;
   collectorScriptPath?: string;
-  codexWorkdir?: string;
   staleAfterMinutes?: string;
   timeoutSeconds?: string;
 }

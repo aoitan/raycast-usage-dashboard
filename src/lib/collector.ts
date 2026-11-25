@@ -12,7 +12,6 @@ export interface RunCollectorOptions {
   service?: ServiceId;
   timeoutSeconds?: number;
   collectorScriptPath?: string;
-  codexWorkdir?: string;
 }
 
 export function resolveCollectorScriptPath(configuredPath?: string): string | null {
@@ -42,25 +41,6 @@ export function resolvePythonBinary(): string {
     }
   }
   return "python3";
-}
-
-function resolveDefaultCodexWorkdir(configuredWorkdir?: string): string | undefined {
-  if (configuredWorkdir?.trim()) {
-    return expandHome(configuredWorkdir);
-  }
-  const cwd = process.cwd();
-  if (
-    cwd &&
-    !cwd.includes(`${path.sep}.config${path.sep}raycast`) &&
-    fs.existsSync(path.join(cwd, "collector", "collect_usage.py"))
-  ) {
-    return cwd;
-  }
-  const repoDir = path.join(os.homedir(), "workspace", "raycast-usage-dashboard");
-  if (fs.existsSync(repoDir)) {
-    return repoDir;
-  }
-  return os.homedir();
 }
 
 function execCollectorWithGracefulKill(
@@ -172,11 +152,6 @@ export async function runCollector(options: RunCollectorOptions): Promise<UsageS
 
   if (options.service) {
     args.push("--service", options.service);
-  }
-
-  const codexWorkdir = resolveDefaultCodexWorkdir(options.codexWorkdir);
-  if (codexWorkdir) {
-    args.push("--codex-workdir", codexWorkdir);
   }
 
   const existingPath = process.env.PATH ?? "";

@@ -9,8 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from collector.collect_usage import collect_codex
-from collector.pty_runner import run_pty_command
+from collector.process_runner import run_cli_command, run_jsonrpc_session
 
 
 def _pid_alive(pid: int) -> bool:
@@ -23,16 +22,34 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-class TestPtyAndConcurrency(unittest.TestCase):
-    def test_no_preexec_fn_in_pty_runner(self):
-        pty_runner_path = Path(__file__).resolve().parent.parent / "pty_runner.py"
-        tree = ast.parse(pty_runner_path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.keyword) and node.arg == "preexec_fn":
-                self.fail("preexec_fn must not be used with threads; use start_new_session=True")
-        self.assertIn("start_new_session=True", pty_runner_path.read_text(encoding="utf-8"))
+class TestProcessAndConcurrency(unittest.TestCase):
+    def test_no_pty_or_preexec_fn_in_collector(self):
+        collector_dir = Path(__file__).resolve().parent.parent
+        forbidden_imports = {"pty", "termios", "tty"}
+        for py_file in sorted(collector_dir.glob("*.py")):
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn(
+                            alias.name.split(".")[0],
+                            forbidden_imports,
+                            f"{py_file.name} must not import {alias.name}",
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotIn(
+                        node.module.split(".")[0],
+                        forbidden_imports,
+                        f"{py_file.name} must not import from {node.module}",
+                    )
+                elif isinstance(node, ast.keyword) and node.arg == "preexec_fn":
+                    self.fail(f"{py_file.name} must not use preexec_fn; use start_new_session=True")
 
-    def test_pty_kills_sigterm_ignoring_descendant_after_leader_exits(self):
+        runner_text = (collector_dir / "process_runner.py").read_text(encoding="utf-8")
+        self.assertIn("start_new_session=True", runner_text)
+
+    def test_cli_command_kills_sigterm_ignoring_descendant_after_leader_exits(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             child_pid_file = tmp / "descendant.pid"
@@ -47,32 +64,28 @@ class TestPtyAndConcurrency(unittest.TestCase):
                 encoding="utf-8",
             )
             leader_script.write_text(
-                "import signal, subprocess, sys, time\n"
-                "child = subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
-                "def _term(signum, frame):\n"
-                "    sys.exit(0)\n"
-                "signal.signal(signal.SIGTERM, _term)\n"
-                "print('READY', flush=True)\n"
-                "time.sleep(30)\n",
+                "import pathlib, subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
+                "deadline = time.monotonic() + 2.0\n"
+                "while time.monotonic() < deadline and not pathlib.Path(sys.argv[2]).exists():\n"
+                "    time.sleep(0.02)\n"
+                "print('done', flush=True)\n",
                 encoding="utf-8",
             )
 
-            res = run_pty_command(
+            res = run_cli_command(
                 [sys.executable, str(leader_script), str(child_script), str(child_pid_file)],
-                slash_cmd="/noop",
-                timeout_sec=2.0,
-                min_boot_wait_sec=0.3,
-                ready_pred=lambda s: "READY" in s,
-                done_pred=lambda s: child_pid_file.exists(),
+                env=os.environ.copy(),
+                timeout_sec=3.0,
             )
-            self.assertTrue(child_pid_file.exists(), f"Descendant did not start: {res.screen!r}")
+            self.assertFalse(res.timed_out)
+            self.assertTrue(child_pid_file.exists())
             descendant_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
             try:
-                # Give kernel brief moment after killpg
                 deadline = time.monotonic() + 1.0
                 while time.monotonic() < deadline and _pid_alive(descendant_pid):
                     time.sleep(0.05)
-                self.assertFalse(_pid_alive(descendant_pid), f"Descendant PID {descendant_pid} survived PTY cleanup")
+                self.assertFalse(_pid_alive(descendant_pid), f"Descendant PID {descendant_pid} survived cleanup")
             finally:
                 if _pid_alive(descendant_pid):
                     try:
@@ -80,7 +93,63 @@ class TestPtyAndConcurrency(unittest.TestCase):
                     except OSError:
                         pass
 
-    def test_collector_sigterm_cleans_up_pty_child(self):
+    def test_jsonrpc_session_cleans_up_sigterm_ignoring_descendant(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            child_pid_file = tmp / "rpc_descendant.pid"
+            child_script = tmp / "rpc_descendant.py"
+            server_script = tmp / "fake_rpc.py"
+
+            child_script.write_text(
+                "import os, pathlib, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            server_script.write_text(
+                "import json, subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    mid = msg.get('id')\n"
+                "    if mid == 1:\n"
+                "        print(json.dumps({'id': 1, 'result': {}}), flush=True)\n"
+                "    elif mid == 2:\n"
+                "        time.sleep(0.2)\n"
+                "        print(json.dumps({'id': 2, 'result': {'rateLimits': {'primary': {'usedPercent': 12}}}}), flush=True)\n"
+                "        break\n"
+                "time.sleep(10)\n",
+                encoding="utf-8",
+            )
+
+            res = run_jsonrpc_session(
+                [sys.executable, str(server_script), str(child_script), str(child_pid_file)],
+                messages=[
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
+                ],
+                expect_ids={1, 2},
+                env=os.environ.copy(),
+                timeout_sec=5.0,
+            )
+            self.assertFalse(res.timed_out)
+            self.assertIn(2, res.responses)
+            self.assertTrue(child_pid_file.exists())
+            descendant_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            try:
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and _pid_alive(descendant_pid):
+                    time.sleep(0.05)
+                self.assertFalse(_pid_alive(descendant_pid), f"JSON-RPC descendant PID {descendant_pid} survived")
+            finally:
+                if _pid_alive(descendant_pid):
+                    try:
+                        os.kill(descendant_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_collector_sigterm_cleans_up_child_process(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             bin_dir = tmp / "bin"
@@ -94,7 +163,6 @@ class TestPtyAndConcurrency(unittest.TestCase):
                 "import os, pathlib, signal, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                 f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
-                "print('OpenAI Codex (v0.171.0)', flush=True)\n"
                 "time.sleep(30)\n",
                 encoding="utf-8",
             )
@@ -115,8 +183,6 @@ class TestPtyAndConcurrency(unittest.TestCase):
                     str(out_file),
                     "--timeout",
                     "15",
-                    "--codex-workdir",
-                    str(tmp),
                 ],
                 env=env,
                 stdout=subprocess.PIPE,
@@ -137,7 +203,7 @@ class TestPtyAndConcurrency(unittest.TestCase):
                 kill_deadline = time.monotonic() + 1.5
                 while time.monotonic() < kill_deadline and _pid_alive(child_pid):
                     time.sleep(0.05)
-                self.assertFalse(_pid_alive(child_pid), f"PTY child PID {child_pid} leaked after collector SIGTERM")
+                self.assertFalse(_pid_alive(child_pid), f"Child PID {child_pid} leaked after collector SIGTERM")
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -159,7 +225,6 @@ class TestPtyAndConcurrency(unittest.TestCase):
             bin_dir.mkdir()
             out_file = tmp / "status.json"
 
-            # Initial cache: codex 10% used (90% left), gemini 20% used (80% left)
             initial = {
                 "schemaVersion": 1,
                 "generatedAt": "2026-11-23T14:00:00Z",
@@ -175,14 +240,14 @@ class TestPtyAndConcurrency(unittest.TestCase):
                             "label": "5h limit",
                             "usedPercent": 10.0,
                             "remainingPercent": 90.0,
-                            "resetAt": "2026-11-24T02:00:00+09:00",
+                            "resetAt": "2026-11-26T02:00:00+09:00",
                             "resetAtRaw": "02:00",
                             "updatedAt": "2026-11-23T14:00:00Z",
                             "stale": False,
                         },
                         "weeklyUsage": None,
                         "extraQuotas": [],
-                        "resetAt": "2026-11-24T02:00:00+09:00",
+                        "resetAt": "2026-11-26T02:00:00+09:00",
                         "resetAtRaw": "02:00",
                         "updatedAt": "2026-11-23T14:00:00Z",
                         "lastAttemptAt": "2026-11-23T14:00:00Z",
@@ -200,15 +265,15 @@ class TestPtyAndConcurrency(unittest.TestCase):
                             "label": "Five Hour Limit Remaining",
                             "usedPercent": 20.0,
                             "remainingPercent": 80.0,
-                            "resetAt": "2026-11-23T18:00:00Z",
-                            "resetAtRaw": "Refreshes in 4h",
+                            "resetAt": "2026-11-26T04:00:00Z",
+                            "resetAtRaw": "2026-11-26T04:00:00Z",
                             "updatedAt": "2026-11-23T14:00:00Z",
                             "stale": False,
                         },
                         "weeklyUsage": None,
                         "extraQuotas": [],
-                        "resetAt": "2026-11-23T18:00:00Z",
-                        "resetAtRaw": "Refreshes in 4h",
+                        "resetAt": "2026-11-26T04:00:00Z",
+                        "resetAtRaw": "2026-11-26T04:00:00Z",
                         "updatedAt": "2026-11-23T14:00:00Z",
                         "lastAttemptAt": "2026-11-23T14:00:00Z",
                         "error": None,
@@ -219,17 +284,19 @@ class TestPtyAndConcurrency(unittest.TestCase):
             }
             out_file.write_text(json.dumps(initial), encoding="utf-8")
 
-            # Fake codex and agy both update to 30% used (70% left) with overlapping runtime
             fake_codex = bin_dir / "codex"
             fake_codex.write_text(
                 f"#!{sys.executable}\n"
-                "import sys, time\n"
-                "print('  >_ OpenAI Codex (v0.171.0)', flush=True)\n"
-                "print('  Context 100% left', flush=True)\n"
-                "time.sleep(0.4)\n"
-                "print('  5h limit:            [██████████████░░░░░░] 70% left (resets 02:00)', flush=True)\n"
-                "print('  Weekly limit:        [██████████████░░░░░░] 70% left (resets 17:55 on 26 Nov)', flush=True)\n"
-                "time.sleep(2.0)\n",
+                "import json, sys, time\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    mid = msg.get('id')\n"
+                "    if mid == 1:\n"
+                "        print(json.dumps({'id': 1, 'result': {}}), flush=True)\n"
+                "    elif mid == 2:\n"
+                "        time.sleep(0.2)\n"
+                "        print(json.dumps({'id': 2, 'result': {'rateLimits': {'limitId': 'codex', 'planType': 'plus', 'primary': {'usedPercent': 30, 'windowDurationMins': 300, 'resetsAt': 1795631907}, 'secondary': {'usedPercent': 40, 'windowDurationMins': 10080, 'resetsAt': 1795683300}}}}), flush=True)\n"
+                "        break\n",
                 encoding="utf-8",
             )
             fake_codex.chmod(0o755)
@@ -237,20 +304,10 @@ class TestPtyAndConcurrency(unittest.TestCase):
             fake_agy = bin_dir / "agy"
             fake_agy.write_text(
                 f"#!{sys.executable}\n"
-                "import sys, time\n"
-                "print('  Antigravity CLI 1.5.15', flush=True)\n"
-                "print('  ? for shortcuts', flush=True)\n"
-                "time.sleep(1.2)\n"
-                "print('└ Models & Quota', flush=True)\n"
-                "print('GEMINI MODELS', flush=True)\n"
-                "print('  Weekly Limit Remaining', flush=True)\n"
-                "print('    [██████████████░░░░░░] 70.00%', flush=True)\n"
-                "print('    Refreshes in 100h 0m', flush=True)\n"
-                "print('  Five Hour Limit Remaining', flush=True)\n"
-                "print('    [██████████████░░░░░░] 70.00%', flush=True)\n"
-                "print('    Refreshes in 4h 0m', flush=True)\n"
-                "print('  ↑/↓ Scroll · esc Close', flush=True)\n"
-                "time.sleep(2.0)\n",
+                "import time\n"
+                "time.sleep(0.3)\n"
+                "print('Gemini Models\\tWeekly Limit Remaining\\t70%\\t2026-11-30T20:00:00Z')\n"
+                "print('Gemini Models\\tFive Hour Limit Remaining\\t70%\\t2026-11-26T00:00:00Z')\n",
                 encoding="utf-8",
             )
             fake_agy.chmod(0o755)
@@ -271,8 +328,6 @@ class TestPtyAndConcurrency(unittest.TestCase):
                     str(out_file),
                     "--timeout",
                     "8",
-                    "--codex-workdir",
-                    str(tmp),
                 ],
                 env=env,
                 stdout=subprocess.PIPE,
@@ -312,38 +367,6 @@ class TestPtyAndConcurrency(unittest.TestCase):
             by_svc = {s["service"]: s for s in final_data["services"]}
             self.assertEqual(by_svc["codex"]["sessionUsage"]["usedPercent"], 30.0)
             self.assertEqual(by_svc["gemini"]["sessionUsage"]["usedPercent"], 30.0)
-
-    def test_codex_staged_rendering_waits_for_weekly_limit(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            fake_codex = tmp / "codex"
-            fake_codex.write_text(
-                f"#!{sys.executable}\n"
-                "import sys, termios, time, tty\n"
-                "print('  >_ OpenAI Codex (v0.171.0)', flush=True)\n"
-                "print('  Context 100% left', flush=True)\n"
-                "buf = ''\n"
-                "start = time.monotonic()\n"
-                "while time.monotonic() - start < 8.0:\n"
-                "    ch = sys.stdin.read(1)\n"
-                "    if not ch:\n"
-                "        break\n"
-                "    buf += ch\n"
-                "    if '/status' in buf and ('\\r' in ch or '\\n' in ch):\n"
-                "        print('  5h limit:            [███████░░░░░░░░░░░░░] 35% left (resets 02:00)', flush=True)\n"
-                "        time.sleep(1.3)\n"
-                "        print('  Weekly limit:        [██████████░░░░░░░░░░] 52% left (resets 17:55 on 26 Nov)', flush=True)\n"
-                "        break\n"
-                "time.sleep(3.0)\n",
-                encoding="utf-8",
-            )
-            fake_codex.chmod(0o755)
-
-            res = collect_codex(timeout_sec=10.0, bin_override=str(fake_codex), workdir=str(tmp))
-            self.assertEqual(res["status"], "ok")
-            self.assertIsNotNone(res["sessionUsage"])
-            self.assertIsNotNone(res["weeklyUsage"], f"Weekly limit dropped due to early exit! screen={res['rawSnippet']}")
-            self.assertEqual(res["weeklyUsage"]["remainingPercent"], 52.0)
 
 
 if __name__ == "__main__":

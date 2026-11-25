@@ -70,7 +70,6 @@ export default function MenuBarCommand() {
         cachePath,
         timeoutSeconds,
         collectorScriptPath: prefs.collectorScriptPath,
-        codexWorkdir: prefs.codexWorkdir,
       });
     } catch {
       // Keep existing cached values visible in the menu bar on failure.
@@ -78,7 +77,7 @@ export default function MenuBarCommand() {
       await reloadCache();
       setIsLoading(false);
     }
-  }, [cachePath, prefs.codexWorkdir, prefs.collectorScriptPath, reloadCache, timeoutSeconds]);
+  }, [cachePath, prefs.collectorScriptPath, reloadCache, timeoutSeconds]);
 
   useEffect(() => {
     let cancelled = false;

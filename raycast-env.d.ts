@@ -12,11 +12,9 @@ type ExtensionPreferences = {
   "cacheFilePath": string,
   /** Collector Script Path (Optional) - Override path to collect_usage.py; leave blank to use the bundled collector */
   "collectorScriptPath"?: string,
-  /** Codex Working Directory (Optional) - Trusted folder path passed to Codex CLI when refreshing */
-  "codexWorkdir"?: string,
   /** Stale Threshold (Minutes) - Mark cached data as stale if older than this many minutes */
   "staleAfterMinutes": string,
-  /** CLI Timeout (Seconds) - Per-CLI PTY timeout in seconds during refresh */
+  /** CLI Timeout (Seconds) - Per-CLI timeout in seconds during refresh */
   "timeoutSeconds": string
 }
 

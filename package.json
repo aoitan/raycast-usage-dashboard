@@ -44,14 +44,6 @@
       "placeholder": "Auto-detected from extension assets"
     },
     {
-      "name": "codexWorkdir",
-      "type": "textfield",
-      "required": false,
-      "title": "Codex Working Directory (Optional)",
-      "description": "Trusted folder path passed to Codex CLI when refreshing",
-      "placeholder": "Leave blank to use default repository/home directory"
-    },
-    {
       "name": "staleAfterMinutes",
       "type": "textfield",
       "required": false,
@@ -65,7 +57,7 @@
       "type": "textfield",
       "required": false,
       "title": "CLI Timeout (Seconds)",
-      "description": "Per-CLI PTY timeout in seconds during refresh",
+      "description": "Per-CLI timeout in seconds during refresh",
       "default": "15",
       "placeholder": "15"
     }

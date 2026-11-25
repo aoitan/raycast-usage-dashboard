@@ -9,8 +9,6 @@
   <array>
     <string>/usr/bin/python3</string>
     <string>/Users/YOUR_USERNAME/workspace/raycast-usage-dashboard/collector/collect_usage.py</string>
-    <string>--codex-workdir</string>
-    <string>/Users/YOUR_USERNAME/workspace/raycast-usage-dashboard</string>
   </array>
 
   <key>EnvironmentVariables</key>
