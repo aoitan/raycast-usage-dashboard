@@ -180,3 +180,7 @@ npm run build:raycast
 - `npm run lint`: ESLint + Prettier チェック（ローカル検証）
 - `npm run lint:store`: Raycast Store 提出用フル検証（公開時は `package.json` の `author` を自身の Raycast ユーザー名に変更してください）
 - `npm run build`: `dist/` へのビルド
+
+## ライセンス
+
+[MIT](LICENSE)
